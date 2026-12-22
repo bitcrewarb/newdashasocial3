@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle, CalendarClock, CheckCircle2, Loader2, X, XCircle } from 'lucide-react';
 import { apiFetch } from '../../services/api';
 import type { BrandAccountCard, BrandContentItem } from '../../shared/brandWorkspaceTypes';
@@ -26,12 +27,24 @@ export const SchedulePostModal: React.FC<SchedulePostModalProps> = ({
     [accounts, formatKind]
   );
 
+  const { data: autopilotData } = useQuery({
+    queryKey: ['autopilot-config'],
+    enabled: open,
+    queryFn: () => apiFetch<{ config: { dryRun: boolean } }>('/autopilot/config'),
+  });
+
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [dateIst, setDateIst] = useState(() => new Date().toISOString().slice(0, 10));
-  const [dryRun, setDryRun] = useState(true);
+  const [dryRun, setDryRun] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{ scheduledCount: number; skippedReasons: string[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open && autopilotData?.config !== undefined) {
+      setDryRun(Boolean(autopilotData.config.dryRun));
+    }
+  }, [open, autopilotData?.config?.dryRun]);
 
   if (!open || !item) return null;
 
@@ -158,7 +171,7 @@ export const SchedulePostModal: React.FC<SchedulePostModalProps> = ({
                 className="mt-1 w-full rounded-lg border border-[#C6A45B]/40 bg-white px-3 py-2 text-xs tabular-nums outline-none focus:border-[#9A7225]"
               />
             </div>
-            <div className="flex items-end pb-1">
+            <div className="flex flex-col justify-end pb-0.5">
               <label className="flex items-center gap-2 text-xs font-medium text-[#1C1915]">
                 <input
                   type="checkbox"
@@ -168,6 +181,15 @@ export const SchedulePostModal: React.FC<SchedulePostModalProps> = ({
                 />
                 Safe dry-run (no live API upload)
               </label>
+              {autopilotData?.config !== undefined && (
+                <span className="mt-0.5 text-[11px] text-[#6E6557]">
+                  Global Dry Run in Settings is{' '}
+                  <strong className={autopilotData.config.dryRun ? 'text-amber-700' : 'text-[#157A4B]'}>
+                    {autopilotData.config.dryRun ? 'ON (Safe)' : 'OFF (Live)'}
+                  </strong>
+                  .
+                </span>
+              )}
             </div>
           </div>
 

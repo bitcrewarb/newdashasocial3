@@ -379,6 +379,13 @@ export const SocialAutomationPage: React.FC = () => {
     }
   }, [autopilotData, draftConfig]);
 
+  useEffect(() => {
+    if (autopilotData?.config) {
+      const serverDryRun = autopilotData.config.dryRun;
+      setDraftConfig((prev) => (prev ? { ...prev, dryRun: serverDryRun } : autopilotData.config));
+    }
+  }, [autopilotData?.config?.dryRun]);
+
   const activeConfig = draftConfig || autopilotData?.config;
   const profiles = profilesData?.profiles || [];
   const brandGroups = profilesData?.brandGroups || [];
@@ -1674,7 +1681,16 @@ export const SocialAutomationPage: React.FC = () => {
           <div className="divide-y divide-[#C6A45B]/25 border-t border-b border-[#C6A45B]/35">
             <label className="py-5 flex items-center justify-between gap-6 cursor-pointer">
               <div className="space-y-0.5">
-                <div className="text-sm font-medium text-[#1C1915]">Practice Mode (recommended first)</div>
+                <div className="flex items-center gap-2 text-sm font-medium text-[#1C1915]">
+                  <span>Global Dry Run / Practice Mode (recommended first)</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                      activeConfig.dryRun ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-900'
+                    }`}
+                  >
+                    {activeConfig.dryRun ? 'Safe ON' : 'Live OFF'}
+                  </span>
+                </div>
                 <div className="text-xs text-[#6E6557]">Simulates every post safely without publishing live.</div>
               </div>
               <input

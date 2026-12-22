@@ -14,6 +14,7 @@ import {
   publishSocialQueueItemNow,
   queueDeckToMatchingAccounts,
   queueVideoToMatchingAccounts,
+  saveAutopilotConfig,
   upsertBrandGroup,
   upsertSocialProfile,
   verifySocialProfileConnection,
@@ -402,6 +403,35 @@ test('publishSocialQueueItemNow publishes a scheduled post immediately and remov
   const item = content.items.find((i) => i.deckKey === deck.deckKey);
   assert.ok(item);
   assert.equal(item.destinations[0]?.status, 'PUBLISHED');
+
+  // When global Dry Run is turned OFF (Live), Post Now must NOT simulate dry-run even on rows previously queued with dry_run=1
+  await saveAutopilotConfig(db, { dryRun: false });
+  const deck2 = await generateCarouselOrImageDeck(db, {
+    date: '2026-12-23',
+    locationId: 'ludhiana-in',
+    mediaType: 'image',
+    contentType: 'panchang',
+    language: 'hi',
+    format: '4:5',
+    brandGroupId: brand.id,
+    generationSource: 'manual_studio',
+    generationReason: 'Live override test',
+  });
+  const queued2 = await queueDeckToMatchingAccounts(db, {
+    deckId: deck2.id,
+    accountIds: [acc.id],
+    dateIst: '2026-12-23',
+    dryRun: true,
+  });
+  assert.equal(queued2.scheduledCount, 1);
+  const qRow2 = await db.get<{ id: number }>(
+    `SELECT id FROM social_publish_queue WHERE brand_group_id = ? AND status = 'SCHEDULED'`,
+    brand.id
+  );
+  assert.ok(qRow2);
+  const liveAttempt = await publishSocialQueueItemNow(db, qRow2.id);
+  assert.notEqual(liveAttempt.outcome, 'dry_run_simulated', 'Post Now must not dry-run when global Dry Run is OFF');
+  assert.equal(liveAttempt.dryRun, false);
 
   await db.close();
 });

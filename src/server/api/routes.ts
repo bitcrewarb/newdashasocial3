@@ -4397,11 +4397,21 @@ export function createApiRouter(): Router {
         : undefined,
     };
     const next = await saveAutopilotConfig(db, patchPayload);
+    let updatedPendingQueueCount = 0;
+    if (parsed.data.dryRun === false) {
+      const upd = await db.run(
+        `UPDATE social_publish_queue SET dry_run = 0 WHERE status = 'SCHEDULED' AND dry_run = 1`
+      );
+      updatedPendingQueueCount = upd.changes || 0;
+    }
     if (parsed.data.ttsMode) {
       config.ttsMode = next.ttsMode;
     }
-    await recordAuditLog(req.user!.id, 'AUTOPILOT_CONFIG_UPDATED', 'app_settings', 'autopilot', parsed.data);
-    res.json({ config: next, ttsModeEnv: config.ttsMode });
+    await recordAuditLog(req.user!.id, 'AUTOPILOT_CONFIG_UPDATED', 'app_settings', 'autopilot', {
+      ...parsed.data,
+      updatedPendingQueueCount,
+    });
+    res.json({ config: next, ttsModeEnv: config.ttsMode, updatedPendingQueueCount });
   });
 
   router.post('/autopilot/emergency-stop', requireAdmin, async (req: AuthedRequest, res) => {

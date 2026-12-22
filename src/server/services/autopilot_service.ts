@@ -2606,7 +2606,13 @@ export type ClaimedJobOutcome = 'published' | 'dry_run_simulated' | 'rescheduled
 export async function executeClaimedAutopilotJob(
   db: AppDb,
   row: ClaimedAutopilotQueueRow,
-  options: { workerId: string; forceDryRun?: boolean; now?: Date; ignoreBrandPauseForManualNow?: boolean }
+  options: {
+    workerId: string;
+    forceDryRun?: boolean;
+    now?: Date;
+    ignoreBrandPauseForManualNow?: boolean;
+    ignoreRowDryRun?: boolean;
+  }
 ): Promise<ClaimedJobOutcome> {
   if (!row.account_id) {
     await db.run(
@@ -2670,7 +2676,9 @@ export async function executeClaimedAutopilotJob(
       }
     })();
 
-    const isDryRun = Boolean(row.dry_run || liveAuto.dryRun || options.forceDryRun);
+    const isDryRun = Boolean(
+      liveAuto.dryRun || options.forceDryRun || (!options.ignoreRowDryRun && row.dry_run)
+    );
     const ytQuota =
       profile.platform === 'youtube' ? await getYouTubeDailyQuotaStatus(db, profile.gcpProjectId) : null;
 
@@ -2843,7 +2851,7 @@ export async function executeClaimedAutopilotJob(
 
     if (outcome.status === 'PUBLISHED') {
       await db.run(
-        `UPDATE social_publish_queue SET status = 'PUBLISHED', remote_post_id = ?, remote_url = ?, error_message = NULL, error_class = 'NONE', correlation_id = ?, published_at = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
+        `UPDATE social_publish_queue SET status = 'PUBLISHED', dry_run = 0, remote_post_id = ?, remote_url = ?, error_message = NULL, error_class = 'NONE', correlation_id = ?, published_at = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
         outcome.remotePostId,
         outcome.remoteUrl,
         outcome.correlationId,
@@ -3120,15 +3128,25 @@ export async function publishSocialQueueItemNow(
 
   await recoverStaleQueueLeases(db);
 
-  const leased = await db.run(
-    `UPDATE social_publish_queue
-     SET locked_by = ?, locked_until = ?, approval_status = 'approved'
-     WHERE id = ? AND status = 'SCHEDULED' AND (locked_until IS NULL OR locked_until < ?)`,
-    workerId,
-    leaseUntilIso,
-    queueId,
-    nowIso
-  );
+  const leased = auto.dryRun
+    ? await db.run(
+        `UPDATE social_publish_queue
+         SET locked_by = ?, locked_until = ?, approval_status = 'approved'
+         WHERE id = ? AND status = 'SCHEDULED' AND (locked_until IS NULL OR locked_until < ?)`,
+        workerId,
+        leaseUntilIso,
+        queueId,
+        nowIso
+      )
+    : await db.run(
+        `UPDATE social_publish_queue
+         SET locked_by = ?, locked_until = ?, approval_status = 'approved', dry_run = 0
+         WHERE id = ? AND status = 'SCHEDULED' AND (locked_until IS NULL OR locked_until < ?)`,
+        workerId,
+        leaseUntilIso,
+        queueId,
+        nowIso
+      );
   if (leased.changes === 0) {
     throw new Error('This post is currently locked by another worker. Try again in a moment.');
   }
@@ -3145,7 +3163,7 @@ export async function publishSocialQueueItemNow(
       ok: false,
       outcome: 'skipped',
       status: 'SKIPPED_CAP',
-      dryRun: Boolean(row.dry_run),
+      dryRun: Boolean(auto.dryRun ? row.dry_run : false),
       remoteUrl: null,
       errorMessage: 'No target social account assigned to this queued post.',
     };
@@ -3156,6 +3174,7 @@ export async function publishSocialQueueItemNow(
       workerId,
       now,
       ignoreBrandPauseForManualNow: true,
+      ignoreRowDryRun: !auto.dryRun,
     })
   );
 
