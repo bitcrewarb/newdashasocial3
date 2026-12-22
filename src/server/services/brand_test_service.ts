@@ -550,12 +550,14 @@ export async function runBrandTestGeneration(
         slidesCount: built.slides.length,
       };
       await db.run(
-        `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-         VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?)`,
+        `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest, brand_group_id, generation_source, generation_reason)
+         VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?, ?, 'brand_test_lab', ?)`,
         renderJobId,
         plan.videoFormat,
         resolvedTemplate.name,
-        JSON.stringify(inputManifest)
+        JSON.stringify(inputManifest),
+        brandGroupId,
+        `Test Lab video render for ${brand.name} (${plan.contentType} · ${resolvedSlug} · ${plan.language.toUpperCase()})`
       );
 
       const { workerPool } = await import('./worker_pool_service');
@@ -690,6 +692,8 @@ export async function runBrandTestGeneration(
     brandGroupId,
     brandIdentity: identity,
     seedVariant: `test_${Date.now()}`,
+    generationSource: 'brand_test_lab',
+    generationReason: `Test Lab ${plan.mediaType} for ${brand.name} (${plan.contentType} · ${plan.language.toUpperCase()})`,
   });
 
   const hookText = deck.hookText || '';

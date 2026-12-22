@@ -50,17 +50,21 @@ export const DataBankPage: React.FC = () => {
     setFeedback(null);
     setErrorMsg(null);
     try {
-      const res = await apiFetch<{ scheduledCount: number; skippedReasons: string[] }>('/social/queue', {
+      const res = await apiFetch<{ scheduledCount: number; skippedReasons?: string[] }>('/social/queue/video', {
         method: 'POST',
         body: JSON.stringify({ jobId: item.jobId }),
       });
       setFeedback(
         res.scheduledCount > 0
           ? `Scheduled ${res.scheduledCount} staggered social upload(s) for "${item.title}".`
-          : `No social channels queued: ${res.skippedReasons.join(' | ')}`
+          : `No social channels queued: ${(res.skippedReasons || []).join(' | ') || 'No matching account found'}`
       );
       queryClient.invalidateQueries({ queryKey: ['data-bank'] });
       queryClient.invalidateQueries({ queryKey: ['social-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['all-posts-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['brand-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['brand-dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['brands-summary'] });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to schedule video to social queue.');
     } finally {

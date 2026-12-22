@@ -540,10 +540,14 @@ export function startAutomationScheduler(getDbFn: () => AppDb): void {
           // keep scheduler alive if cleanup encounters a locked file
         }
       }
-      const { processDueSocialQueue, startDailyVideoBatch } = await import('./auto_pipeline_service');
+      const { processDueSocialQueue, recoverQueuedRenderJobs, startDailyVideoBatch } = await import('./auto_pipeline_service');
       const { getAutopilotConfig, getNowIstParts, isWithinIstWindow, processAutopilotQueue, runDailyAutopilotGeneration } = await import(
         './autopilot_service'
       );
+
+      if (process.env.DISABLE_IN_PROCESS_QUEUE !== 'true') {
+        await recoverQueuedRenderJobs(db);
+      }
 
       const autopilot = await getAutopilotConfig(db);
       const { dateIst, timeIst } = getNowIstParts();

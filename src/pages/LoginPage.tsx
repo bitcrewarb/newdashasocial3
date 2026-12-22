@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import backdropImg from '../assets/images/vedic_celestial_backdrop_1797568323160.jpg';
+import emblemImg from '../assets/images/dashamarg_emblem_1797568319198.jpg';
 
 export const LoginPage: React.FC = () => {
   const { needsInitialAdmin, login, bootstrapAdmin } = useAuth();
@@ -31,7 +33,7 @@ export const LoginPage: React.FC = () => {
   return (
     <div className="min-h-screen relative flex items-center justify-center p-6 bg-[#F4EFE4] overflow-hidden">
       <img
-        src="/src/assets/images/vedic_celestial_backdrop_1797568323160.jpg"
+        src={backdropImg}
         alt=""
         className="absolute inset-0 w-full h-full object-cover opacity-15 pointer-events-none"
         referrerPolicy="no-referrer"
@@ -39,7 +41,7 @@ export const LoginPage: React.FC = () => {
       <div className="relative z-10 w-full max-w-md bg-white/95 border border-[#C6A45B]/45 rounded-xl p-8">
         <div className="flex flex-col items-center text-center mb-7">
           <img
-            src="/src/assets/images/dashamarg_emblem_1797568319198.jpg"
+            src={emblemImg}
             alt="Dashamarg Emblem"
             className="h-16 w-16 rounded-xl object-cover border border-[#C6A45B]/45 mb-4"
             referrerPolicy="no-referrer"

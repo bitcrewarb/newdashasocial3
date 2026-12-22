@@ -52,8 +52,14 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
 const StudioLayout = lazyWithRetry(() =>
   import('./layouts/StudioLayout').then((m) => ({ default: m.StudioLayout }))
 );
-const OverviewPage = lazyWithRetry(() =>
-  import('./pages/OverviewPage').then((m) => ({ default: m.OverviewPage }))
+const BrandsDashboardPage = lazyWithRetry(() =>
+  import('./pages/BrandsDashboardPage').then((m) => ({ default: m.BrandsDashboardPage }))
+);
+const BrandWorkspacePage = lazyWithRetry(() =>
+  import('./pages/BrandWorkspacePage').then((m) => ({ default: m.BrandWorkspacePage }))
+);
+const AllPostsPage = lazyWithRetry(() =>
+  import('./pages/AllPostsPage').then((m) => ({ default: m.AllPostsPage }))
 );
 const PanchangPage = lazyWithRetry(() =>
   import('./pages/PanchangPage').then((m) => ({ default: m.PanchangPage }))
@@ -79,17 +85,8 @@ const CreativeStudioPage = lazyWithRetry(() =>
 const CarouselStudioPage = lazyWithRetry(() =>
   import('./pages/CarouselStudioPage').then((m) => ({ default: m.CarouselStudioPage }))
 );
-const CalendarPage = lazyWithRetry(() =>
-  import('./pages/CalendarPage').then((m) => ({ default: m.CalendarPage }))
-);
 const PhraseBankPage = lazyWithRetry(() =>
   import('./pages/PhraseBankPage').then((m) => ({ default: m.PhraseBankPage }))
-);
-const SettingsPage = lazyWithRetry(() =>
-  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
-);
-const SocialAutomationPage = lazyWithRetry(() =>
-  import('./pages/SocialAutomationPage').then((m) => ({ default: m.SocialAutomationPage }))
 );
 const BrandStudioPage = lazyWithRetry(() =>
   import('./pages/BrandStudioPage').then((m) => ({ default: m.BrandStudioPage }))
@@ -108,12 +105,6 @@ const TestPostingPage = lazyWithRetry(() =>
 );
 const DataBankPage = lazyWithRetry(() =>
   import('./pages/DataBankPage').then((m) => ({ default: m.DataBankPage }))
-);
-const TodayContentPage = lazyWithRetry(() =>
-  import('./pages/TodayContentPage').then((m) => ({ default: m.TodayContentPage }))
-);
-const PostSchedulePage = lazyWithRetry(() =>
-  import('./pages/PostSchedulePage').then((m) => ({ default: m.PostSchedulePage }))
 );
 const ActivitySafetyPage = lazyWithRetry(() =>
   import('./pages/ActivitySafetyPage').then((m) => ({ default: m.ActivitySafetyPage }))
@@ -268,18 +259,32 @@ const StudioShell: React.FC = () => {
           }
         >
           <Routes>
-            <Route path="/" element={<OverviewPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
-            <Route path="/today" element={<TodayContentPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
-            <Route path="/schedule" element={<PostSchedulePage onSelectDate={setSelectedDate} selectedLocationId={selectedLocationId} />} />
+            <Route path="/" element={<BrandsDashboardPage />} />
+            <Route
+              path="/brands/:id"
+              element={
+                <BrandWorkspacePage
+                  selectedDate={selectedDate}
+                  selectedLocationId={selectedLocationId}
+                />
+              }
+            />
+            <Route path="/posts" element={<AllPostsPage />} />
+            <Route path="/today" element={<Navigate to="/posts" replace />} />
+            <Route path="/schedule" element={<Navigate to="/posts" replace />} />
+            <Route path="/calendar" element={<Navigate to="/posts?tab=calendar" replace />} />
+            <Route path="/social" element={<Navigate to="/" replace />} />
             <Route path="/activity" element={<ActivitySafetyPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
+            <Route path="/test-posting" element={<TestPostingPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
+            <Route path="/settings" element={<SettingsHubPage />} />
             <Route path="/panchang" element={<PanchangPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
             <Route path="/rashifal" element={<RashifalPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
             <Route path="/numerology" element={<NumerologyPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
             <Route path="/scripts" element={<ScriptStudioPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
             <Route path="/design-studio" element={<Navigate to="/videos" replace />} />
             <Route path="/videos" element={<VideoStudioPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
+            <Route path="/carousels" element={<Navigate to="/carousel-studio" replace />} />
             <Route path="/carousel-studio" element={<CarouselStudioPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
-            <Route path="/social" element={<SocialAutomationPage />} />
             <Route
               path="/social/brand/:id"
               element={
@@ -295,10 +300,7 @@ const StudioShell: React.FC = () => {
             <Route path="/creatives" element={<CreativeStudioPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
             <Route path="/data-bank" element={<DataBankPage />} />
             <Route path="/test-lab" element={<TestLabPage />} />
-            <Route path="/test-posting" element={<TestPostingPage selectedDate={selectedDate} selectedLocationId={selectedLocationId} />} />
-            <Route path="/calendar" element={<CalendarPage onSelectDate={setSelectedDate} selectedLocationId={selectedLocationId} />} />
             <Route path="/phrases" element={<PhraseBankPage />} />
-            <Route path="/settings" element={<SettingsHubPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>

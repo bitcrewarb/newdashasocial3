@@ -45,6 +45,8 @@ export interface PublishAttemptRow {
   queue_id: number | null;
   job_id: string;
   account_id: number | null;
+  brand_group_id?: number | null;
+  brand_name?: string | null;
   account_label: string;
   account_handle: string;
   platform: SocialPlatform;
@@ -154,6 +156,7 @@ export async function startPublishAttempt(
     queueId?: number | null;
     jobId: string;
     accountId?: number | null;
+    brandGroupId?: number | null;
     accountLabel: string;
     accountHandle?: string;
     platform: SocialPlatform;
@@ -171,18 +174,28 @@ export async function startPublishAttempt(
   const correlationId = params.correlationId || createCorrelationId(params.mode === 'simulation' ? 'sim' : 'pub');
   const captionPreview = params.caption.replace(/\s+/g, ' ').trim().slice(0, 220);
 
+  let resolvedBrandGroupId: number | null = params.brandGroupId ?? null;
+  if (resolvedBrandGroupId === null && params.accountId) {
+    const accRow = await db.get<{ brand_group_id: number | null }>(
+      `SELECT brand_group_id FROM social_account_profiles WHERE id = ?`,
+      params.accountId
+    );
+    resolvedBrandGroupId = accRow?.brand_group_id ?? null;
+  }
+
   const info = await db.run(
     `INSERT INTO publish_attempts (
-       correlation_id, run_id, mode, queue_id, job_id, account_id, account_label, account_handle,
+       correlation_id, run_id, mode, queue_id, job_id, account_id, brand_group_id, account_label, account_handle,
        platform, media_type, content_type, language, template_id, deity_key, content_hash,
        title, caption_preview, status, retry_number
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?)`,
     correlationId,
     params.runId ?? null,
     params.mode,
     params.queueId ?? null,
     params.jobId,
     params.accountId ?? null,
+    resolvedBrandGroupId,
     params.accountLabel,
     params.accountHandle || '',
     params.platform,
@@ -645,6 +658,7 @@ export interface AttemptFilterParams {
   mode?: string;
   platform?: string;
   accountId?: number;
+  brandGroupId?: number;
   status?: string;
   errorClass?: string;
   runId?: string;
@@ -657,44 +671,51 @@ export async function listPublishAttempts(db: AppDb, filters: AttemptFilterParam
   const args: unknown[] = [];
 
   if (filters.mode && ['live', 'dry_run', 'simulation'].includes(filters.mode)) {
-    where.push('mode = ?');
+    where.push('pa.mode = ?');
     args.push(filters.mode);
   }
   if (filters.platform && ['youtube', 'instagram', 'facebook', 'twitter'].includes(filters.platform)) {
-    where.push('platform = ?');
+    where.push('pa.platform = ?');
     args.push(filters.platform);
   }
   if (typeof filters.accountId === 'number' && Number.isFinite(filters.accountId)) {
-    where.push('account_id = ?');
+    where.push('pa.account_id = ?');
     args.push(filters.accountId);
   }
+  if (typeof filters.brandGroupId === 'number' && Number.isFinite(filters.brandGroupId)) {
+    where.push('pa.brand_group_id = ?');
+    args.push(filters.brandGroupId);
+  }
   if (filters.status) {
-    where.push('status = ?');
+    where.push('pa.status = ?');
     args.push(filters.status);
   }
   if (filters.errorClass) {
-    where.push('error_class = ?');
+    where.push('pa.error_class = ?');
     args.push(filters.errorClass);
   }
   if (filters.runId) {
-    where.push('run_id = ?');
+    where.push('pa.run_id = ?');
     args.push(filters.runId);
   }
   if (filters.search && filters.search.trim().length > 0) {
     const q = `%${filters.search.trim()}%`;
-    where.push('(account_label LIKE ? OR title LIKE ? OR correlation_id LIKE ? OR error_message LIKE ? OR template_id LIKE ?)');
+    where.push('(pa.account_label LIKE ? OR pa.title LIKE ? OR pa.correlation_id LIKE ? OR pa.error_message LIKE ? OR pa.template_id LIKE ?)');
     args.push(q, q, q, q, q);
   }
 
   const sql = `
-    SELECT * FROM publish_attempts
+    SELECT pa.*, bg.name AS brand_name
+    FROM publish_attempts pa
+    LEFT JOIN brand_groups bg ON bg.id = pa.brand_group_id
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-    ORDER BY id DESC
+    ORDER BY pa.id DESC
     LIMIT ?
   `;
   const limit = Math.min(500, Math.max(10, filters.limit ?? 150));
   const rows = await db.all<PublishAttemptRow>(sql, ...args, limit);
 
+  const summaryWhere = where.map((w) => w.replace(/\bpa\./g, ''));
   const summary =
     (await db.get<Record<string, number | null>>(
       `SELECT
@@ -706,7 +727,7 @@ export async function listPublishAttempts(db: AppDb, filters: AttemptFilterParam
          SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed,
          SUM(CASE WHEN status = 'POLICY_STOPPED' THEN 1 ELSE 0 END) AS policyStopped
        FROM publish_attempts
-       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`,
+       ${summaryWhere.length ? `WHERE ${summaryWhere.join(' AND ')}` : ''}`,
       ...args
     )) || {};
 

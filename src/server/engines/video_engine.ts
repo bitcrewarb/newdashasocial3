@@ -546,91 +546,7 @@ export async function renderVideoJob(
     footerLeft?: string;
   }
 ): Promise<{ outputPath: string; validation: VideoValidationReport }> {
-  if (!params.slides || params.slides.length === 0) {
-    throw new Error('Cannot render video with zero slides.');
-  }
-  if (params.voiceAssetPath && !fs.existsSync(params.voiceAssetPath)) {
-    throw new Error(`Missing voice audio asset: ${params.voiceAssetPath}`);
-  }
-
-  const fps = params.fps || DEFAULT_VIDEO_FPS;
-  const { width, height } = getVideoDimensions(params.format);
-  const isVertical = height > width;
-
-  const template = resolveVideoTemplate(params.templateId || params.themeName);
-  const animPreset = resolveAnimationPreset(params.animationPresetId);
-  const theme = getVisualTheme(template.name);
-  const brandDefaults = await getBrandWatermarkConfig(db);
-  const frameStyle = normalizeFrameStyle(params.frameStyle ?? template.defaultFrameStyle ?? brandDefaults.frameStyle);
-  const voiceSpeed = Math.max(0.7, Math.min(1.4, params.voiceSpeed ?? 1.15));
-  const voicePitch = Math.max(-20, Math.min(20, Math.round(params.voicePitch ?? 0)));
-  const voiceTone: VoiceToneId = params.voiceTone ?? 'energetic_hook';
-
-  let savedPresenterEnabled = true;
-  let savedPresenterAssetId: number | null = null;
-  try {
-    const vdRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['videoDesign']);
-    if (vdRow) {
-      const parsedVd = JSON.parse(vdRow.value) as {
-        presenterEnabled?: boolean;
-        presenterAssetId?: number | null;
-      };
-      if (typeof parsedVd.presenterEnabled === 'boolean') savedPresenterEnabled = parsedVd.presenterEnabled;
-      if (typeof parsedVd.presenterAssetId === 'number' || parsedVd.presenterAssetId === null) {
-        savedPresenterAssetId = parsedVd.presenterAssetId ?? null;
-      }
-    }
-  } catch {
-    // ignore parse fallback
-  }
-
-  let voiceDictionary: Record<string, string> = {};
-  let mithiVoiceHi: string | null = null;
-  let mithiVoiceEn: string | null = null;
-  try {
-    const voiceRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['voice']);
-    if (voiceRow) {
-      const parsedVoice = JSON.parse(voiceRow.value) as {
-        pronunciationDictionary?: Record<string, string>;
-        mithiVoiceHi?: string;
-        mithiVoiceEn?: string;
-      };
-      if (parsedVoice?.pronunciationDictionary && typeof parsedVoice.pronunciationDictionary === 'object') {
-        voiceDictionary = parsedVoice.pronunciationDictionary;
-      }
-      if (typeof parsedVoice?.mithiVoiceHi === 'string' && parsedVoice.mithiVoiceHi.trim()) {
-        mithiVoiceHi = parsedVoice.mithiVoiceHi.trim().toLowerCase();
-      }
-      if (typeof parsedVoice?.mithiVoiceEn === 'string' && parsedVoice.mithiVoiceEn.trim()) {
-        mithiVoiceEn = parsedVoice.mithiVoiceEn.trim().toLowerCase();
-      }
-    }
-  } catch {
-    // ignore parse fallback
-  }
-  const effectivePresenterEnabled = params.presenterEnabled ?? savedPresenterEnabled;
-  const effectivePresenterAssetId =
-    params.presenterAssetId !== undefined ? params.presenterAssetId : savedPresenterAssetId;
-
   const workDir = path.join(config.temporaryDir, params.jobId);
-  fs.mkdirSync(workDir, { recursive: true });
-  fs.mkdirSync(config.generatedDir, { recursive: true });
-
-  const isBroadcastReel = isBroadcastTemplate(template);
-  const burnSubtitles = params.burnSubtitles ?? false;
-  const enableMotion = params.enableMotionEffects ?? false;
-  const enableParticles = (params.enableParticles ?? true) && animPreset.enableParticles;
-  const enableDynamicFrame = isBroadcastReel ? false : (params.enableDynamicFrame ?? false);
-  const enableGlints = enableDynamicFrame && animPreset.enableLightSweep;
-
-  const watermarkEnabled = isBroadcastReel ? false : (params.watermarkEnabled ?? false);
-  const watermarkPosition: WatermarkPosition = params.watermarkPosition ?? brandDefaults.watermarkPosition;
-  const watermarkOpacity = Math.max(
-    0.1,
-    Math.min(1.0, params.watermarkOpacity ?? brandDefaults.watermarkOpacity)
-  );
-  const watermarkScale: WatermarkScale = params.watermarkScale ?? brandDefaults.watermarkScale;
-
   const updateJob = async (
     status: string,
     progress: number,
@@ -666,6 +582,90 @@ export async function renderVideoJob(
 
   try {
     await updateJob('RUNNING', 5, null, null, null, null);
+
+    if (!params.slides || params.slides.length === 0) {
+      throw new Error('Cannot render video with zero slides.');
+    }
+    if (params.voiceAssetPath && !fs.existsSync(params.voiceAssetPath)) {
+      throw new Error(`Missing voice audio asset: ${params.voiceAssetPath}`);
+    }
+
+    const fps = params.fps || DEFAULT_VIDEO_FPS;
+    const { width, height } = getVideoDimensions(params.format);
+    const isVertical = height > width;
+
+    const template = resolveVideoTemplate(params.templateId || params.themeName);
+    const animPreset = resolveAnimationPreset(params.animationPresetId);
+    const theme = getVisualTheme(template.name);
+    const brandDefaults = await getBrandWatermarkConfig(db);
+    const frameStyle = normalizeFrameStyle(params.frameStyle ?? template.defaultFrameStyle ?? brandDefaults.frameStyle);
+    const voiceSpeed = Math.max(0.7, Math.min(1.4, params.voiceSpeed ?? 1.15));
+    const voicePitch = Math.max(-20, Math.min(20, Math.round(params.voicePitch ?? 0)));
+    const voiceTone: VoiceToneId = params.voiceTone ?? 'energetic_hook';
+
+    let savedPresenterEnabled = true;
+    let savedPresenterAssetId: number | null = null;
+    try {
+      const vdRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['videoDesign']);
+      if (vdRow) {
+        const parsedVd = JSON.parse(vdRow.value) as {
+          presenterEnabled?: boolean;
+          presenterAssetId?: number | null;
+        };
+        if (typeof parsedVd.presenterEnabled === 'boolean') savedPresenterEnabled = parsedVd.presenterEnabled;
+        if (typeof parsedVd.presenterAssetId === 'number' || parsedVd.presenterAssetId === null) {
+          savedPresenterAssetId = parsedVd.presenterAssetId ?? null;
+        }
+      }
+    } catch {
+      // ignore parse fallback
+    }
+
+    let voiceDictionary: Record<string, string> = {};
+    let mithiVoiceHi: string | null = null;
+    let mithiVoiceEn: string | null = null;
+    try {
+      const voiceRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['voice']);
+      if (voiceRow) {
+        const parsedVoice = JSON.parse(voiceRow.value) as {
+          pronunciationDictionary?: Record<string, string>;
+          mithiVoiceHi?: string;
+          mithiVoiceEn?: string;
+        };
+        if (parsedVoice?.pronunciationDictionary && typeof parsedVoice.pronunciationDictionary === 'object') {
+          voiceDictionary = parsedVoice.pronunciationDictionary;
+        }
+        if (typeof parsedVoice?.mithiVoiceHi === 'string' && parsedVoice.mithiVoiceHi.trim()) {
+          mithiVoiceHi = parsedVoice.mithiVoiceHi.trim().toLowerCase();
+        }
+        if (typeof parsedVoice?.mithiVoiceEn === 'string' && parsedVoice.mithiVoiceEn.trim()) {
+          mithiVoiceEn = parsedVoice.mithiVoiceEn.trim().toLowerCase();
+        }
+      }
+    } catch {
+      // ignore parse fallback
+    }
+    const effectivePresenterEnabled = params.presenterEnabled ?? savedPresenterEnabled;
+    const effectivePresenterAssetId =
+      params.presenterAssetId !== undefined ? params.presenterAssetId : savedPresenterAssetId;
+
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(config.generatedDir, { recursive: true });
+
+    const isBroadcastReel = isBroadcastTemplate(template);
+    const burnSubtitles = params.burnSubtitles ?? false;
+    const enableMotion = params.enableMotionEffects ?? false;
+    const enableParticles = (params.enableParticles ?? true) && animPreset.enableParticles;
+    const enableDynamicFrame = isBroadcastReel ? false : (params.enableDynamicFrame ?? false);
+    const enableGlints = enableDynamicFrame && animPreset.enableLightSweep;
+
+    const watermarkEnabled = isBroadcastReel ? false : (params.watermarkEnabled ?? false);
+    const watermarkPosition: WatermarkPosition = params.watermarkPosition ?? brandDefaults.watermarkPosition;
+    const watermarkOpacity = Math.max(
+      0.1,
+      Math.min(1.0, params.watermarkOpacity ?? brandDefaults.watermarkOpacity)
+    );
+    const watermarkScale: WatermarkScale = params.watermarkScale ?? brandDefaults.watermarkScale;
 
     // 0. Automatic Layout Validation across all slides before rendering
     const layoutReports = params.slides.map((slide) =>

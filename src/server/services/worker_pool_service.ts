@@ -30,6 +30,8 @@ export interface DeadLetterJobRow {
   id: number;
   job_id: string;
   account_id: number | null;
+  brand_group_id?: number | null;
+  brand_name?: string | null;
   account_label: string | null;
   platform: string;
   media_type: string;
@@ -179,17 +181,25 @@ export async function recoverStaleQueueLeases(db: AppDb): Promise<number> {
   return info.changes;
 }
 
-export async function listDeadLetterJobs(db: AppDb, limit = 100): Promise<DeadLetterJobRow[]> {
+export async function listDeadLetterJobs(db: AppDb, limit = 100, brandGroupId?: number): Promise<DeadLetterJobRow[]> {
   const safeLimit = Math.min(250, Math.max(10, Math.round(limit)));
+  const where = [`q.status = 'FAILED'`];
+  const args: unknown[] = [];
+  if (typeof brandGroupId === 'number' && Number.isInteger(brandGroupId) && brandGroupId > 0) {
+    where.push('q.brand_group_id = ?');
+    args.push(brandGroupId);
+  }
   return db.all<DeadLetterJobRow>(
-    `SELECT q.id, q.job_id, q.account_id, p.account_label, q.platform, q.media_type,
+    `SELECT q.id, q.job_id, q.account_id, q.brand_group_id, bg.name AS brand_name, p.account_label, q.platform, q.media_type,
             q.title, q.attempts, COALESCE(q.error_class, 'NONE') AS error_class,
             q.error_message, q.scheduled_date_ist, q.created_at
      FROM social_publish_queue q
      LEFT JOIN social_account_profiles p ON p.id = q.account_id
-     WHERE q.status = 'FAILED'
+     LEFT JOIN brand_groups bg ON bg.id = q.brand_group_id
+     WHERE ${where.join(' AND ')}
      ORDER BY q.id DESC
      LIMIT ?`,
+    ...args,
     safeLimit
   );
 }

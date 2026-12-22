@@ -1540,6 +1540,7 @@ function pumpBatchQueue(): void {
             await scheduleVideoToSocialQueue(task.db, { jobId: task.jobId, startDelayMinutes: 2 });
           }
         } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
           const checkRow = await task.db.get<{ status: string }>(
             `SELECT status FROM render_jobs WHERE job_id = ?`,
             [task.jobId]
@@ -1547,8 +1548,18 @@ function pumpBatchQueue(): void {
           if (checkRow?.status !== 'CANCELLED') {
             logStructured('error', 'daily_batch_render_failed', {
               jobId: task.jobId,
-              error: err instanceof Error ? err.message : String(err),
+              error: msg,
             });
+            await task.db
+              .run(
+                `UPDATE render_jobs
+                 SET status = 'FAILED',
+                     error_message = COALESCE(error_message, ?),
+                     completed_at = COALESCE(completed_at, datetime('now'))
+                 WHERE job_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`,
+                [msg.slice(0, 1000), task.jobId]
+              )
+              .catch(() => undefined);
           }
         } finally {
           queuedJobIds.delete(task.jobId);
@@ -1559,6 +1570,29 @@ function pumpBatchQueue(): void {
         pumpBatchQueue();
       });
   }
+}
+
+export function getBatchQueueDiagnostics(): {
+  pendingCount: number;
+  activeDispatches: number;
+  trackedJobIds: number;
+} {
+  return {
+    pendingCount: pendingBatchTasks.length,
+    activeDispatches: activeRenderDispatches,
+    trackedJobIds: queuedJobIds.size,
+  };
+}
+
+function parseManifestSafely<T extends Record<string, unknown>>(raw: unknown): T {
+  if (!raw) return {} as T;
+  if (typeof raw === 'string') {
+    return JSON.parse(raw || '{}') as T;
+  }
+  if (typeof raw === 'object') {
+    return raw as T;
+  }
+  return {} as T;
 }
 
 export async function cancelBrandBatchJobs(
@@ -1575,7 +1609,7 @@ export async function cancelBrandBatchJobs(
   );
   for (const r of dbRows) {
     try {
-      const m = JSON.parse(r.input_manifest || '{}') as { brandGroupId?: number | null };
+      const m = parseManifestSafely<{ brandGroupId?: number | null }>(r.input_manifest);
       if (m.brandGroupId === brandGroupId && !jobIds.includes(r.job_id)) {
         jobIds.push(r.job_id);
       }
@@ -1588,20 +1622,25 @@ export async function cancelBrandBatchJobs(
 }
 
 /**
- * Re-queues any unstarted daily_auto_video jobs stored in the database after a server restart.
+ * Re-queues any unstarted daily_auto_video jobs stored in the database after a server restart or idle gap.
  */
 export async function recoverQueuedRenderJobs(db: AppDb): Promise<number> {
-  const rows = await db.all<{ job_id: string; format: VideoFormat; input_manifest: string }>(
-    `SELECT job_id, format, input_manifest FROM render_jobs
+  const rows = await db.all<{
+    job_id: string;
+    format: VideoFormat;
+    input_manifest: string;
+    brand_group_id: number | null;
+  }>(
+    `SELECT job_id, format, input_manifest, brand_group_id FROM render_jobs
      WHERE job_type = 'daily_auto_video' AND status IN ('QUEUED', 'PENDING')
-     ORDER BY id ASC LIMIT 60`
+     ORDER BY id ASC LIMIT 250`
   );
 
   let recovered = 0;
   for (const row of rows) {
     if (queuedJobIds.has(row.job_id)) continue;
     try {
-      const m = JSON.parse(row.input_manifest || '{}') as {
+      const m = parseManifestSafely<{
         date?: string;
         locationId?: string;
         contentType?: 'panchang' | 'rashifal' | 'numerology' | 'dosh_upay' | 'vastu' | 'palmistry';
@@ -1625,8 +1664,18 @@ export async function recoverQueuedRenderJobs(db: AppDb): Promise<number> {
         seedVariant?: string;
         targetAccountIds?: number[];
         manualTrigger?: boolean;
-      };
-      if (!m.date || !m.contentType || !m.signOrNumber) continue;
+      }>(row.input_manifest);
+
+      if (!m.date || !m.contentType || !m.signOrNumber) {
+        await db.run(
+          `UPDATE render_jobs
+           SET status = 'FAILED', error_message = 'Incomplete render manifest — cannot recover job.', completed_at = datetime('now')
+           WHERE job_id = ? AND status IN ('QUEUED', 'PENDING')`,
+          [row.job_id]
+        );
+        continue;
+      }
+
       const tpl = resolveVideoTemplate(m.templateId);
       pendingBatchTasks.push({
         db,
@@ -1654,19 +1703,29 @@ export async function recoverQueuedRenderJobs(db: AppDb): Promise<number> {
         autoQueueMultiAccount: Boolean(m.autoQueueMultiAccount),
         dryRun: m.dryRun,
         claimedHooks: new Set<number>(),
-        brandGroupId: m.brandGroupId ?? null,
+        brandGroupId: m.brandGroupId ?? row.brand_group_id ?? null,
         categoryId: m.categoryId ?? null,
         seedVariant: m.seedVariant,
         targetAccountIds: m.targetAccountIds,
-        manualTrigger: Boolean(m.manualTrigger),
+        manualTrigger: typeof m.manualTrigger === 'boolean' ? m.manualTrigger : true,
       });
       queuedJobIds.add(row.job_id);
       recovered++;
-    } catch {
-      // skip invalid manifest
+    } catch (err) {
+      await db
+        .run(
+          `UPDATE render_jobs
+           SET status = 'FAILED', error_message = ?, completed_at = datetime('now')
+           WHERE job_id = ? AND status IN ('QUEUED', 'PENDING')`,
+          [err instanceof Error ? err.message : 'Invalid render manifest JSON.', row.job_id]
+        )
+        .catch(() => undefined);
     }
   }
-  if (recovered > 0) pumpBatchQueue();
+  if (recovered > 0) {
+    logStructured('info', 'queued_render_jobs_recovered', { count: recovered });
+    pumpBatchQueue();
+  }
   return recovered;
 }
 
@@ -2019,10 +2078,20 @@ export async function startDailyVideoBatch(
       targetAccountIds: params.targetAccountIds,
       manualTrigger: Boolean(params.manualTrigger),
     };
+    const genSource = params.manualTrigger ? 'manual_pack' : 'autopilot';
+    const genReason = `${params.manualTrigger ? 'Manual brand pack' : 'Daily autopilot'} video (${item.contentType} · ${item.signOrNumber} · ${language.toUpperCase()})`;
     await db.run(
-      `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'daily_auto_video', 'QUEUED', 0, ?, ?, ?)`,
-      [jobId, format, itemTpl.name, JSON.stringify(manifest)]
+      `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest, brand_group_id, generation_source, generation_reason)
+       VALUES (?, 'daily_auto_video', 'QUEUED', 0, ?, ?, ?, ?, ?, ?)`,
+      [
+        jobId,
+        format,
+        itemTpl.name,
+        JSON.stringify(manifest),
+        params.brandGroupId ?? null,
+        genSource,
+        genReason,
+      ]
     );
     queuedSpecs.push({
       jobId,

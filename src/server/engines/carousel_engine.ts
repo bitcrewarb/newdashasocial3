@@ -1038,6 +1038,8 @@ export async function generateCarouselOrImageDeck(
     categoryId?: number | null;
     brandIdentity?: BrandIdentity | null;
     seedVariant?: string;
+    generationSource?: string;
+    generationReason?: string;
   }
 ): Promise<GeneratedCarouselDeck> {
   fs.mkdirSync(config.carouselsDir, { recursive: true });
@@ -1351,8 +1353,9 @@ export async function generateCarouselOrImageDeck(
     `INSERT INTO image_carousels (
        deck_key, date, location_id, media_type, content_type, sign_or_number,
        language, format, template_theme, title, caption, hashtags,
-       slide_count, slides_json, file_paths_json, content_hash, approval_status, brand_group_id, category_id
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?)`,
+       slide_count, slides_json, file_paths_json, content_hash, approval_status,
+       brand_group_id, category_id, generation_source, generation_reason
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?, ?, ?)`,
     [
       deckKey,
       params.date,
@@ -1372,6 +1375,9 @@ export async function generateCarouselOrImageDeck(
       contentHash,
       params.brandGroupId ?? null,
       params.categoryId ?? null,
+      params.generationSource || (params.brandGroupId ? 'brand_studio' : 'manual_studio'),
+      params.generationReason ||
+        `${params.mediaType === 'carousel' ? 'Carousel' : 'Image'} generated for ${params.contentType} (${params.language.toUpperCase()})`,
     ]
   );
 
@@ -1402,7 +1408,7 @@ export async function generateCarouselOrImageDeck(
 
 export async function listCarouselDecks(
   db: AppDb,
-  limitOrFilters?: number | { date?: string; language?: string; contentType?: string; limit?: number }
+  limitOrFilters?: number | { date?: string; language?: string; contentType?: string; brandGroupId?: number; limit?: number }
 ): Promise<GeneratedCarouselDeck[]> {
   const filters = typeof limitOrFilters === 'number' ? { limit: limitOrFilters } : limitOrFilters;
   const where: string[] = [];
@@ -1418,6 +1424,10 @@ export async function listCarouselDecks(
   if (filters?.contentType) {
     where.push('content_type = ?');
     args.push(filters.contentType);
+  }
+  if (typeof filters?.brandGroupId === 'number' && Number.isInteger(filters.brandGroupId) && filters.brandGroupId > 0) {
+    where.push('brand_group_id = ?');
+    args.push(filters.brandGroupId);
   }
   const limit = Math.max(1, Math.min(200, filters?.limit || 40));
   const sql = `SELECT * FROM image_carousels ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`;

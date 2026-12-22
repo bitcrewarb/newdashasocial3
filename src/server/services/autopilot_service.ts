@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import path from 'path';
 import { Readable } from 'stream';
 import type { AppDb } from '../db/app_db';
 import { isUniqueConstraintError } from '../db/app_db';
@@ -11,6 +12,7 @@ import {
   signPublicAssetToken,
   signPublicMediaToken,
 } from '../core/crypto_vault';
+import { resolveConfinedPath } from '../core/security';
 import { buildOAuth1Header, formatCompliantPostCopy, PLATFORM_POLICIES, SocialPlatform } from '../engines/social_publisher';
 import { generateCarouselOrImageDeck, generateDailyCarouselBatch } from '../engines/carousel_engine';
 import {
@@ -25,6 +27,16 @@ import {
   validateBrandReadiness,
 } from '../../shared/brandIsolation';
 import { appendFullDisclaimer, FULL_DESCRIPTION_DISCLAIMER_TEXT } from '../../shared/legalDisclaimer';
+import type {
+  BrandAccountCard,
+  BrandContentDestination,
+  BrandContentItem,
+  BrandDashboardPayload,
+  BrandGeneratingJob,
+  BrandSummaryItem,
+  ConnectionDiagnosticsResult,
+  DiagnosticCheckItem,
+} from '../../shared/brandWorkspaceTypes';
 import {
   computeEffectiveDailyCap,
   computeTokenExpiryStatus,
@@ -98,6 +110,7 @@ export interface SocialAccountProfileView {
   lastPublishedAt: string | null;
   lastPublishedUrl: string | null;
   brandGroupId: number | null;
+  lastDiagnostics: ConnectionDiagnosticsResult | null;
   createdAt?: string | null;
 }
 
@@ -139,6 +152,13 @@ export interface BrandGroupView {
   postedTodayCount: number;
   renderingCount: number;
   notes: string;
+  description: string;
+  logoAssetId: number | null;
+  defaultSchedule: {
+    generationTimeIst?: string;
+    windowStartIst?: string;
+    windowEndIst?: string;
+  };
   accounts: SocialAccountProfileView[];
   platformSlots: Record<SocialPlatform, number>;
   createdAt?: string | null;
@@ -190,16 +210,26 @@ export async function logAutomationEvent(
     category: string;
     message: string;
     accountId?: number | null;
+    brandGroupId?: number | null;
     platform?: string | null;
     details?: Record<string, unknown>;
   }
 ): Promise<void> {
+  let resolvedBrandGroupId: number | null = params.brandGroupId ?? null;
+  if (resolvedBrandGroupId === null && params.accountId) {
+    const acc = await db.get<{ brand_group_id: number | null }>(
+      `SELECT brand_group_id FROM social_account_profiles WHERE id = ?`,
+      params.accountId
+    ).catch(() => null);
+    resolvedBrandGroupId = acc?.brand_group_id ?? null;
+  }
   await db.run(
-    `INSERT INTO automation_logs (level, category, account_id, platform, message, details_json)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO automation_logs (level, category, account_id, brand_group_id, platform, message, details_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     params.level,
     params.category,
     params.accountId ?? null,
+    resolvedBrandGroupId,
     params.platform ?? null,
     params.message,
     JSON.stringify(params.details || {})
@@ -371,6 +401,8 @@ interface RawSocialProfileRow {
   rate_limit_usage_pct?: number | null;
   rate_limit_reset_at?: string | null;
   brand_group_id?: number | null;
+  last_published_at?: string | null;
+  last_diagnostics_json?: string | Record<string, unknown> | null;
 }
 
 interface ProfileCountsMap {
@@ -538,6 +570,16 @@ async function rowToProfileView(
     lastPublishedAt,
     lastPublishedUrl,
     brandGroupId: row.brand_group_id ?? null,
+    lastDiagnostics: (() => {
+      if (!row.last_diagnostics_json) return null;
+      try {
+        return (typeof row.last_diagnostics_json === 'string'
+          ? JSON.parse(row.last_diagnostics_json)
+          : row.last_diagnostics_json) as ConnectionDiagnosticsResult;
+      } catch {
+        return null;
+      }
+    })(),
     createdAt: row.created_at ?? null,
   };
 }
@@ -784,6 +826,9 @@ interface RawBrandGroupRow {
   avoid_same_day_repeats?: number;
   avoid_prev_day_streak?: number;
   notes: string;
+  description?: string | null;
+  logo_asset_id?: number | null;
+  default_schedule_json?: string | Record<string, unknown> | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -837,7 +882,9 @@ export async function listBrandGroups(db: AppDb): Promise<BrandGroupView[]> {
   const renderCountMap = new Map<number, number>();
   for (const r of activeRenders) {
     try {
-      const m = JSON.parse(r.input_manifest || '{}') as { brandGroupId?: number | null };
+      const m = (typeof r.input_manifest === 'string' ? JSON.parse(r.input_manifest || '{}') : r.input_manifest || {}) as {
+        brandGroupId?: number | null;
+      };
       if (m.brandGroupId) {
         renderCountMap.set(m.brandGroupId, (renderCountMap.get(m.brandGroupId) || 0) + 1);
       }
@@ -920,6 +967,18 @@ export async function listBrandGroups(db: AppDb): Promise<BrandGroupView[]> {
       postedTodayCount: st.postedToday,
       renderingCount: renderCountMap.get(r.id) || 0,
       notes: r.notes || '',
+      description: r.description || '',
+      logoAssetId: r.logo_asset_id ?? null,
+      defaultSchedule: (() => {
+        if (!r.default_schedule_json) return {};
+        try {
+          return (typeof r.default_schedule_json === 'string'
+            ? JSON.parse(r.default_schedule_json)
+            : r.default_schedule_json) as BrandGroupView['defaultSchedule'];
+        } catch {
+          return {};
+        }
+      })(),
       accounts,
       platformSlots,
       createdAt: r.created_at ?? null,
@@ -959,6 +1018,12 @@ export async function upsertBrandGroup(
     starterLordKey?: KeptLordKey | 'all';
     starterHookPack?: 'none' | StarterHookPack;
     notes?: string;
+    description?: string;
+    defaultSchedule?: {
+      generationTimeIst?: string;
+      windowStartIst?: string;
+      windowEndIst?: string;
+    };
   }
 ): Promise<BrandGroupView> {
   const safeName = params.name.trim().slice(0, 80);
@@ -1026,7 +1091,7 @@ export async function upsertBrandGroup(
            cta_tagline = ?, cta_subscribe_label = ?, cta_subscribe_sub = ?,
            hashtag_base = ?, rotation_pool = ?, rotation_lord_key = ?,
            avoid_same_day_repeats = ?, avoid_prev_day_streak = ?,
-           notes = ?, updated_at = datetime('now')
+           notes = ?, description = ?, default_schedule_json = ?, updated_at = datetime('now')
          WHERE id = ?`,
         safeName,
         lang,
@@ -1052,6 +1117,12 @@ export async function upsertBrandGroup(
         params.avoidSameDayRepeats !== undefined ? (params.avoidSameDayRepeats ? 1 : 0) : (existing.avoid_same_day_repeats ?? 1),
         params.avoidPrevDayStreak !== undefined ? (params.avoidPrevDayStreak ? 1 : 0) : (existing.avoid_prev_day_streak ?? 1),
         notes,
+        params.description !== undefined ? params.description.trim().slice(0, 500) : (existing.description || ''),
+        params.defaultSchedule !== undefined
+          ? JSON.stringify(params.defaultSchedule)
+          : typeof existing.default_schedule_json === 'string'
+            ? existing.default_schedule_json
+            : JSON.stringify(existing.default_schedule_json || {}),
         params.id
       );
 
@@ -1066,8 +1137,9 @@ export async function upsertBrandGroup(
          include_images, is_enabled, auto_generate_enabled, auto_post_enabled,
          brand_wordmark, handle_label, website_label, cta_tagline,
          cta_subscribe_label, cta_subscribe_sub, hashtag_base,
-         rotation_pool, rotation_lord_key, avoid_same_day_repeats, avoid_prev_day_streak, notes
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         rotation_pool, rotation_lord_key, avoid_same_day_repeats, avoid_prev_day_streak,
+         notes, description, default_schedule_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       groupKey,
       safeName,
       lang,
@@ -1092,7 +1164,9 @@ export async function upsertBrandGroup(
       rotationLordKey,
       avoidSameDay,
       avoidPrevStreak,
-      notes
+      notes,
+      (params.description || '').trim().slice(0, 500),
+      JSON.stringify(params.defaultSchedule || {})
     );
 
     const newId = Number(info.lastInsertRowid);
@@ -1164,8 +1238,16 @@ export async function setBrandGroupControls(
   return allGroups.find((g) => g.id === id)!;
 }
 
-export async function deleteBrandGroup(db: AppDb, id: number): Promise<void> {
+export async function deleteBrandGroup(db: AppDb, id: number): Promise<{ cancelledQueueCount: number }> {
+  let cancelledQueueCount = 0;
   await db.transaction(async (tx) => {
+    const cancelRes = await tx.run(
+      `UPDATE social_publish_queue
+       SET status = 'CANCELLED', error_message = COALESCE(error_message, 'Cancelled because parent brand was deleted')
+       WHERE brand_group_id = ? AND status = 'SCHEDULED'`,
+      id
+    );
+    cancelledQueueCount = Number(cancelRes.changes || 0);
     await tx.run(`DELETE FROM brand_designs WHERE brand_group_id = ?`, id);
     await tx.run(`DELETE FROM phrase_history WHERE brand_group_id = ?`, id);
     await tx.run(`DELETE FROM prediction_history WHERE brand_group_id = ?`, id);
@@ -1176,8 +1258,9 @@ export async function deleteBrandGroup(db: AppDb, id: number): Promise<void> {
   await logAutomationEvent(db, {
     level: 'info',
     category: 'brand_group',
-    message: `Deleted Brand ID ${id} and purged its isolated designs/hooks while keeping linked social profiles intact.`,
+    message: `Deleted Brand ID ${id}, cancelled ${cancelledQueueCount} scheduled post(s), and preserved linked social profiles.`,
   });
+  return { cancelledQueueCount };
 }
 
 export async function deleteSocialProfile(db: AppDb, id: number): Promise<void> {
@@ -1240,9 +1323,33 @@ async function getProfileCredentials(db: AppDb, accountId: number): Promise<{
 export async function verifySocialProfileConnection(
   db: AppDb,
   accountId: number
-): Promise<{ ok: boolean; details: string; handle?: string }> {
+): Promise<ConnectionDiagnosticsResult> {
+  const checkedAt = new Date().toISOString();
+  const checks: DiagnosticCheckItem[] = [];
+  const warnings: string[] = [];
+
+  const persistDiag = async (diag: ConnectionDiagnosticsResult) => {
+    await db.run(
+      `UPDATE social_account_profiles SET last_diagnostics_json = ? WHERE id = ?`,
+      JSON.stringify(diag),
+      accountId
+    );
+    return diag;
+  };
+
   const { profile, creds } = await getProfileCredentials(db, accountId);
-  if (!creds) return { ok: false, details: 'No API keys saved for this account yet. Click Edit to add them.' };
+  if (!creds) {
+    checks.push({ name: 'Credentials', status: 'error', message: 'No API keys saved for this account yet.' });
+    return persistDiag({
+      ok: false,
+      status: 'unconfigured',
+      details: 'No API keys saved for this account yet. Click Edit to add them.',
+      warnings,
+      checks,
+      checkedAt,
+    });
+  }
+  checks.push({ name: 'Credentials', status: 'ok', message: 'Encrypted credentials found in vault.' });
 
   try {
     if (profile.platform === 'youtube') {
@@ -1260,19 +1367,43 @@ export async function verifySocialProfileConnection(
         }),
       });
       const tokenJson = (await tokenRes.json()) as { access_token?: string; error_description?: string };
-      if (!tokenRes.ok || !tokenJson.access_token) throw new Error(tokenJson.error_description || 'Google login rejected these keys. Check Client ID, Secret, and Refresh Token.');
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        throw new Error(tokenJson.error_description || 'Google login rejected these keys. Check Client ID, Secret, and Refresh Token.');
+      }
+      checks.push({ name: 'OAuth Token Refresh', status: 'ok', message: 'Google access token refreshed.' });
+
       const chanRes = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
         headers: { Authorization: `Bearer ${tokenJson.access_token}` },
       });
       const chanJson = (await chanRes.json()) as { items?: Array<{ snippet?: { title?: string } }>; error?: { message?: string } };
-      if (!chanRes.ok || !chanJson.items?.length) throw new Error(chanJson.error?.message || 'Connected to Google, but could not find a YouTube channel for this login.');
+      if (!chanRes.ok || !chanJson.items?.length) {
+        throw new Error(chanJson.error?.message || 'Connected to Google, but could not find a YouTube channel for this login.');
+      }
       const title = chanJson.items[0].snippet?.title || profile.account_label;
+      checks.push({ name: 'Channel Lookup', status: 'ok', message: `Verified channel "${title}".` });
+
+      const quota = await getYouTubeDailyQuotaStatus(db, profile.gcp_project_id || undefined);
+      if (quota.remainingUploads <= 0) {
+        warnings.push(`YouTube daily quota exhausted for GCP project "${quota.gcpProjectId}".`);
+        checks.push({ name: 'Daily Quota', status: 'warn', message: `${quota.unitsUsed}/${quota.dailyLimit} units used today.` });
+      } else {
+        checks.push({ name: 'Daily Quota', status: 'ok', message: `${quota.remainingUploads} upload(s) remaining today.` });
+      }
+
       await db.run(
         `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
         title,
         accountId
       );
-      return { ok: true, handle: title, details: `Connected to YouTube channel: ${title}` };
+      return persistDiag({
+        ok: true,
+        status: warnings.length > 0 ? 'warning' : 'connected',
+        handle: title,
+        details: `Connected to YouTube channel: ${title}`,
+        warnings,
+        checks,
+        checkedAt,
+      });
     }
 
     if (profile.platform === 'instagram') {
@@ -1287,19 +1418,38 @@ export async function verifySocialProfileConnection(
       const data = (await res.json()) as { id?: string; username?: string; error?: { message?: string } };
       if (!res.ok || !data.id) throw new Error(data.error?.message || 'Instagram rejected the Account ID or Access Token.');
       const handle = data.username ? `@${data.username}` : data.id;
+      checks.push({ name: 'Graph API Identity', status: 'ok', message: `Verified Instagram Business account ${handle}.` });
+
+      const effectiveAppUrl = process.env.APP_URL || config.appUrl || '';
+      const hasHttpsAppUrl = Boolean(
+        effectiveAppUrl &&
+          effectiveAppUrl.startsWith('https://') &&
+          !effectiveAppUrl.includes('localhost') &&
+          !effectiveAppUrl.includes('127.0.0.1')
+      );
+      if (!hasHttpsAppUrl) {
+        warnings.push('Public HTTPS APP_URL is not configured; live Instagram media publishing requires an HTTPS URL.');
+        checks.push({ name: 'Public HTTPS Media URL', status: 'warn', message: `APP_URL="${effectiveAppUrl || 'unset'}" is not public HTTPS.` });
+      } else {
+        checks.push({ name: 'Public HTTPS Media URL', status: 'ok', message: 'Public HTTPS APP_URL detected.' });
+      }
+
       await db.run(
         `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
         handle,
         accountId
       );
-      const hasHttpsAppUrl = Boolean(config.appUrl && config.appUrl.startsWith('https://') && !config.appUrl.includes('localhost') && !config.appUrl.includes('127.0.0.1'));
-      return {
+      return persistDiag({
         ok: true,
+        status: warnings.length > 0 ? 'warning' : 'connected',
         handle,
         details: hasHttpsAppUrl
           ? `Connected to Instagram: ${handle}`
-          : `Connected to Instagram: ${handle}. Note: set a public HTTPS APP_URL before posting live media.`,
-      };
+          : `Connected to Instagram: ${handle} (warning: public HTTPS APP_URL required for live posts).`,
+        warnings,
+        checks,
+        checkedAt,
+      });
     }
 
     if (profile.platform === 'facebook') {
@@ -1314,12 +1464,21 @@ export async function verifySocialProfileConnection(
       const data = (await res.json()) as { id?: string; name?: string; error?: { message?: string } };
       if (!res.ok || !data.id) throw new Error(data.error?.message || 'Facebook rejected the Page ID or Page Access Token.');
       const handle = data.name || data.id;
+      checks.push({ name: 'Page Verification', status: 'ok', message: `Verified Facebook Page "${handle}".` });
       await db.run(
         `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
         handle,
         accountId
       );
-      return { ok: true, handle, details: `Connected to Facebook Page: ${handle}` };
+      return persistDiag({
+        ok: true,
+        status: 'connected',
+        handle,
+        details: `Connected to Facebook Page: ${handle}`,
+        warnings,
+        checks,
+        checkedAt,
+      });
     }
 
     if (!creds.apiKey?.trim() || !creds.apiSecret?.trim() || !creds.accessToken?.trim() || !creds.accessTokenSecret?.trim()) {
@@ -1341,16 +1500,33 @@ export async function verifySocialProfileConnection(
     const data = (await res.json()) as { data?: { username?: string }; detail?: string };
     if (!res.ok || !data.data?.username) throw new Error(data.detail || 'X (Twitter) rejected these API keys.');
     const handle = `@${data.data.username}`;
+    checks.push({ name: 'OAuth 1.0a Identity', status: 'ok', message: `Verified X handle ${handle}.` });
     await db.run(
       `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
       handle,
       accountId
     );
-    return { ok: true, handle, details: `Connected to X account: ${handle}` };
+    return persistDiag({
+      ok: true,
+      status: 'connected',
+      handle,
+      details: `Connected to X account: ${handle}`,
+      warnings,
+      checks,
+      checkedAt,
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    checks.push({ name: 'Connection Check', status: 'error', message: msg });
     await db.run(`UPDATE social_account_profiles SET last_error = ? WHERE id = ?`, msg, accountId);
-    return { ok: false, details: msg };
+    return persistDiag({
+      ok: false,
+      status: 'error',
+      details: msg,
+      warnings,
+      checks,
+      checkedAt,
+    });
   }
 }
 
@@ -2078,15 +2254,29 @@ export async function queueDeckToMatchingAccounts(
   const matchesDeckLanguage = (profileLang: AccountLanguageScope) =>
     deck.language === 'common' || profileLang === 'common' || profileLang === deck.language;
 
+  const skippedReasons: string[] = [];
   const targets =
     params.accountIds && params.accountIds.length > 0
-      ? profiles.filter(
-          (p) =>
-            params.accountIds!.includes(p.id) &&
-            p.isEnabled &&
-            !p.isPausedByHealth &&
-            matchesDeckLanguage(p.languageScope)
-        )
+      ? profiles.filter((p) => {
+          if (!params.accountIds!.includes(p.id)) return false;
+          if (effectiveGroupId && p.brandGroupId !== effectiveGroupId) {
+            skippedReasons.push(`${p.accountLabel}: blocked by brand isolation (belongs to a different brand).`);
+            return false;
+          }
+          if (!p.isEnabled) {
+            skippedReasons.push(`${p.accountLabel}: account is disabled.`);
+            return false;
+          }
+          if (p.isPausedByHealth) {
+            skippedReasons.push(`${p.accountLabel}: account is paused by health safeguard.`);
+            return false;
+          }
+          if (!matchesDeckLanguage(p.languageScope)) {
+            skippedReasons.push(`${p.accountLabel}: language mismatch (${p.languageScope} vs ${deck.language}).`);
+            return false;
+          }
+          return true;
+        })
       : effectiveGroupId
         ? profiles.filter(
             (p) =>
@@ -2108,7 +2298,6 @@ export async function queueDeckToMatchingAccounts(
   const dateIst = params.dateIst || deck.date || getNowIstParts().dateIst;
   const dryRunFlag = params.dryRun ?? auto.dryRun ? 1 : 0;
   const approval = auto.requireManualApproval ? 'pending_review' : 'approved';
-  const skippedReasons: string[] = [];
   let scheduledCount = 0;
 
   for (const acc of targets) {
@@ -2237,15 +2426,29 @@ export async function queueVideoToMatchingAccounts(
   const matchesVideoLanguage = (profileLang: AccountLanguageScope) =>
     params.language === 'common' || profileLang === 'common' || profileLang === params.language;
 
+  const preSkippedReasons: string[] = [];
   const targets =
     params.accountIds && params.accountIds.length > 0
-      ? profiles.filter(
-          (p) =>
-            params.accountIds!.includes(p.id) &&
-            p.isEnabled &&
-            !p.isPausedByHealth &&
-            matchesVideoLanguage(p.languageScope)
-        )
+      ? profiles.filter((p) => {
+          if (!params.accountIds!.includes(p.id)) return false;
+          if (params.brandGroupId && p.brandGroupId !== params.brandGroupId) {
+            preSkippedReasons.push(`${p.accountLabel}: blocked by brand isolation (belongs to a different brand).`);
+            return false;
+          }
+          if (!p.isEnabled) {
+            preSkippedReasons.push(`${p.accountLabel}: account is disabled.`);
+            return false;
+          }
+          if (p.isPausedByHealth) {
+            preSkippedReasons.push(`${p.accountLabel}: account is paused by health safeguard.`);
+            return false;
+          }
+          if (!matchesVideoLanguage(p.languageScope)) {
+            preSkippedReasons.push(`${p.accountLabel}: language mismatch (${p.languageScope} vs ${params.language}).`);
+            return false;
+          }
+          return true;
+        })
       : params.brandGroupId
         ? profiles.filter(
             (p) =>
@@ -2272,7 +2475,7 @@ export async function queueVideoToMatchingAccounts(
     .update(`video:${params.seedVariant || ''}:${params.brandGroupId ?? ''}:${params.contentType}:${params.signOrNumber}:${params.language}:${dateIst}`)
     .digest('hex')
     .slice(0, 24);
-  const skippedReasons: string[] = [];
+  const skippedReasons: string[] = [...preSkippedReasons];
   let scheduledCount = 0;
 
   for (const acc of targets) {
@@ -2403,7 +2606,7 @@ export type ClaimedJobOutcome = 'published' | 'dry_run_simulated' | 'rescheduled
 export async function executeClaimedAutopilotJob(
   db: AppDb,
   row: ClaimedAutopilotQueueRow,
-  options: { workerId: string; forceDryRun?: boolean; now?: Date }
+  options: { workerId: string; forceDryRun?: boolean; now?: Date; ignoreBrandPauseForManualNow?: boolean }
 ): Promise<ClaimedJobOutcome> {
   if (!row.account_id) {
     await db.run(
@@ -2436,9 +2639,10 @@ export async function executeClaimedAutopilotJob(
       return 'skipped';
     }
 
-    // Live per-brand Auto-Post check: turning OFF stops queued uploads immediately WITHOUT deleting them
+    // Live per-brand Auto-Post check: turning OFF stops background queued uploads WITHOUT deleting them
+    // (Explicit admin "Post Now" action can bypass this pause.)
     const ownerBrandId = row.brand_group_id ?? profile.brandGroupId ?? null;
-    if (ownerBrandId) {
+    if (ownerBrandId && !options.ignoreBrandPauseForManualNow) {
       const brandRow = await db.get<{ auto_post_enabled: number | boolean }>(
         `SELECT auto_post_enabled FROM brand_groups WHERE id = ?`,
         ownerBrandId
@@ -2566,7 +2770,7 @@ export async function executeClaimedAutopilotJob(
           if (checkStop.emergencyStop) {
             throw new PublishAbortedBeforeSendError('Emergency Stop activated before upload started.');
           }
-          if (ownerBrandId) {
+          if (ownerBrandId && !options.ignoreBrandPauseForManualNow) {
             const bRow = await db.get<{ auto_post_enabled: number | boolean }>(
               `SELECT auto_post_enabled FROM brand_groups WHERE id = ?`,
               ownerBrandId
@@ -2851,6 +3055,132 @@ export async function processAutopilotQueue(
   };
 }
 
+export async function publishSocialQueueItemNow(
+  db: AppDb,
+  queueId: number
+): Promise<{
+  found: boolean;
+  ok: boolean;
+  alreadyPublished?: boolean;
+  outcome?: ClaimedJobOutcome;
+  status: string;
+  dryRun: boolean;
+  remoteUrl: string | null;
+  errorMessage: string | null;
+}> {
+  const row = await db.get<ClaimedAutopilotQueueRow & { status: string; remote_url: string | null }>(
+    `SELECT * FROM social_publish_queue WHERE id = ?`,
+    queueId
+  );
+  if (!row) {
+    return {
+      found: false,
+      ok: false,
+      status: 'NOT_FOUND',
+      dryRun: false,
+      remoteUrl: null,
+      errorMessage: 'Queue post not found.',
+    };
+  }
+  if (row.status === 'PUBLISHED') {
+    return {
+      found: true,
+      ok: true,
+      alreadyPublished: true,
+      outcome: 'published',
+      status: 'PUBLISHED',
+      dryRun: Boolean(row.dry_run),
+      remoteUrl: row.remote_url ?? null,
+      errorMessage: null,
+    };
+  }
+  if (row.status === 'UPLOADING') {
+    throw new Error('This post is already uploading right now.');
+  }
+  if (row.status !== 'SCHEDULED') {
+    throw new Error(`Cannot post immediately while status is "${row.status}".`);
+  }
+
+  const auto = await getAutopilotConfig(db);
+  if (auto.emergencyStop) {
+    return {
+      found: true,
+      ok: false,
+      status: row.status,
+      dryRun: Boolean(row.dry_run),
+      remoteUrl: null,
+      errorMessage: 'Emergency Stop is active. Turn off Emergency Stop in Settings before posting.',
+    };
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const workerId = `instant_${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+  const leaseUntilIso = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+  await recoverStaleQueueLeases(db);
+
+  const leased = await db.run(
+    `UPDATE social_publish_queue
+     SET locked_by = ?, locked_until = ?, approval_status = 'approved'
+     WHERE id = ? AND status = 'SCHEDULED' AND (locked_until IS NULL OR locked_until < ?)`,
+    workerId,
+    leaseUntilIso,
+    queueId,
+    nowIso
+  );
+  if (leased.changes === 0) {
+    throw new Error('This post is currently locked by another worker. Try again in a moment.');
+  }
+
+  if (!row.account_id) {
+    await db.run(
+      `UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ?, locked_by = NULL, locked_until = NULL WHERE id = ? AND locked_by = ?`,
+      'No target social account assigned to this queued post.',
+      queueId,
+      workerId
+    );
+    return {
+      found: true,
+      ok: false,
+      outcome: 'skipped',
+      status: 'SKIPPED_CAP',
+      dryRun: Boolean(row.dry_run),
+      remoteUrl: null,
+      errorMessage: 'No target social account assigned to this queued post.',
+    };
+  }
+
+  const outcome = await workerPool.runInLane(row.platform, () =>
+    executeClaimedAutopilotJob(db, row, {
+      workerId,
+      now,
+      ignoreBrandPauseForManualNow: true,
+    })
+  );
+
+  const updated = await db.get<{
+    status: string;
+    dry_run: number | boolean;
+    remote_url: string | null;
+    error_message: string | null;
+  }>(
+    `SELECT status, dry_run, remote_url, error_message FROM social_publish_queue WHERE id = ?`,
+    queueId
+  );
+
+  const finalStatus = updated?.status || row.status;
+  return {
+    found: true,
+    ok: finalStatus === 'PUBLISHED',
+    outcome,
+    status: finalStatus,
+    dryRun: Boolean(updated?.dry_run ?? row.dry_run),
+    remoteUrl: updated?.remote_url ?? null,
+    errorMessage: updated?.error_message ?? null,
+  };
+}
+
 export async function runDailyAutopilotGeneration(
   db: AppDb,
   params?: { dateIst?: string; forceDryRun?: boolean; manualTrigger?: boolean; brandGroupId?: number }
@@ -3013,7 +3343,9 @@ export async function runDailyAutopilotGeneration(
         }
         for (const vr of todayVideoManifests) {
           try {
-            const m = JSON.parse(vr.input_manifest || '{}') as { brandGroupId?: number | null; date?: string; templateId?: string };
+            const m = (
+              typeof vr.input_manifest === 'string' ? JSON.parse(vr.input_manifest || '{}') : vr.input_manifest || {}
+            ) as { brandGroupId?: number | null; date?: string; templateId?: string };
             if (m.brandGroupId === group.id && m.date === dateIst && m.templateId) {
               usedIdsForBrand.add(m.templateId);
             }
@@ -3031,7 +3363,8 @@ export async function runDailyAutopilotGeneration(
         if (!prevBrandLastTemplateId) {
           for (let i = todayVideoManifests.length - 1; i >= 0; i--) {
             try {
-              const m = JSON.parse(todayVideoManifests[i].input_manifest || '{}') as {
+              const rawM = todayVideoManifests[i].input_manifest;
+              const m = (typeof rawM === 'string' ? JSON.parse(rawM || '{}') : rawM || {}) as {
                 brandGroupId?: number | null;
                 date?: string;
                 templateId?: string;
@@ -3280,23 +3613,97 @@ export async function generateSingleSignImage(
   });
 }
 
-export async function listAutomationLogs(db: AppDb, limit = 100) {
-  return db.all(`SELECT * FROM automation_logs ORDER BY id DESC LIMIT ?`, limit);
+export async function listAutomationLogs(
+  db: AppDb,
+  limit = 100,
+  filters?: { brandGroupId?: number; accountId?: number; level?: string; category?: string }
+) {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  if (filters?.brandGroupId) {
+    where.push('al.brand_group_id = ?');
+    args.push(filters.brandGroupId);
+  }
+  if (filters?.accountId) {
+    where.push('al.account_id = ?');
+    args.push(filters.accountId);
+  }
+  if (filters?.level && ['info', 'warn', 'error'].includes(filters.level)) {
+    where.push('al.level = ?');
+    args.push(filters.level);
+  }
+  if (filters?.category) {
+    where.push('al.category = ?');
+    args.push(filters.category);
+  }
+  return db.all(
+    `SELECT al.*, bg.name AS brand_name, p.account_label
+     FROM automation_logs al
+     LEFT JOIN brand_groups bg ON bg.id = al.brand_group_id
+     LEFT JOIN social_account_profiles p ON p.id = al.account_id
+     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+     ORDER BY al.id DESC
+     LIMIT ?`,
+    ...args,
+    limit
+  );
 }
 
-export async function listAutomationRuns(db: AppDb, limit = 30) {
-  return db.all(`SELECT * FROM automation_runs ORDER BY id DESC LIMIT ?`, limit);
+export async function listAutomationRuns(db: AppDb, limit = 30, brandGroupId?: number) {
+  if (brandGroupId) {
+    return db.all(
+      `SELECT ar.*, bg.name AS brand_name
+       FROM automation_runs ar
+       LEFT JOIN brand_groups bg ON bg.id = ar.brand_group_id
+       WHERE ar.brand_group_id = ?
+       ORDER BY ar.id DESC
+       LIMIT ?`,
+      brandGroupId,
+      limit
+    );
+  }
+  return db.all(
+    `SELECT ar.*, bg.name AS brand_name
+     FROM automation_runs ar
+     LEFT JOIN brand_groups bg ON bg.id = ar.brand_group_id
+     ORDER BY ar.id DESC
+     LIMIT ?`,
+    limit
+  );
 }
 
-export async function getPublishingCalendarOverview(db: AppDb) {
+export async function getPublishingCalendarOverview(
+  db: AppDb,
+  filters?: { brandGroupId?: number; status?: string; platform?: string }
+) {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  if (filters?.brandGroupId) {
+    where.push('q.brand_group_id = ?');
+    args.push(filters.brandGroupId);
+  }
+  if (filters?.status) {
+    where.push('q.status = ?');
+    args.push(filters.status);
+  }
+  if (filters?.platform) {
+    where.push('q.platform = ?');
+    args.push(filters.platform);
+  }
+
   const queueItems = await db.all<{ scheduled_for_utc: string } & Record<string, unknown>>(
-    `SELECT q.id, q.job_id, q.account_id, p.account_label, p.language_scope, q.platform,
-            q.media_type, q.content_type, q.title, q.status, q.approval_status, q.dry_run,
-            q.scheduled_date_ist, q.scheduled_for_utc, q.published_at, q.remote_url, q.error_message
+    `SELECT q.id, q.job_id, q.account_id, q.brand_group_id, bg.name AS brand_name,
+            p.account_label, p.handle AS account_handle, p.language_scope, q.platform,
+            q.media_type, q.media_type AS media_kind, q.content_type, q.title, q.status,
+            q.approval_status, q.dry_run, q.scheduled_date_ist, q.scheduled_for_utc,
+            q.published_at, q.remote_url, q.error_message
      FROM social_publish_queue q
      LEFT JOIN social_account_profiles p ON p.id = q.account_id
+     LEFT JOIN brand_groups bg ON bg.id = q.brand_group_id
+     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
      ORDER BY q.scheduled_for_utc DESC
-     LIMIT 120`
+     LIMIT 150`,
+    ...args
   );
 
   return queueItems.map((item) => {
@@ -3309,3 +3716,718 @@ export async function getPublishingCalendarOverview(db: AppDb) {
     };
   });
 }
+
+// =============================================================================
+// Consolidated Brand Workspace APIs (Brands Dashboard, Brand Overview, Content)
+// =============================================================================
+export async function getLegacyUnassignedCounts(db: AppDb) {
+  const [videos, carousels, accounts, queue] = await Promise.all([
+    db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c
+       FROM render_jobs
+       WHERE brand_group_id IS NULL
+         AND job_type != 'diagnostic_test'
+         AND COALESCE(input_manifest->>'isTestLabRender', 'false') != 'true'`
+    ),
+    db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM image_carousels WHERE brand_group_id IS NULL`),
+    db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM social_account_profiles WHERE brand_group_id IS NULL`),
+    db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE brand_group_id IS NULL`),
+  ]);
+  return {
+    videos: Number(videos?.c || 0),
+    carousels: Number(carousels?.c || 0),
+    accounts: Number(accounts?.c || 0),
+    queue: Number(queue?.c || 0),
+  };
+}
+
+function buildBrandSummary(
+  group: BrandGroupView,
+  stats: {
+    generatedToday: number;
+    upcomingScheduled: number;
+    publishedTotal: number;
+    publishedToday: number;
+    failedCount: number;
+    skippedCount: number;
+    lastError: string | null;
+    lastPublishedAt: string | null;
+  }
+): BrandSummaryItem {
+  let connectedAccounts = 0;
+  let warningAccounts = 0;
+  let errorAccounts = 0;
+  let unconfiguredAccounts = 0;
+
+  for (const acc of group.accounts) {
+    if (!acc.configured) {
+      unconfiguredAccounts++;
+    } else if (acc.policyPaused || acc.isPausedByHealth || acc.lastDiagnostics?.status === 'error') {
+      errorAccounts++;
+    } else if (acc.lastDiagnostics?.status === 'warning' || acc.healthStatus === 'warning') {
+      warningAccounts++;
+    } else {
+      connectedAccounts++;
+    }
+  }
+
+  return {
+    id: group.id,
+    groupKey: group.groupKey,
+    name: group.name,
+    description: group.description || '',
+    languageScope: group.languageScope,
+    contentTypes: group.contentTypes,
+    signMode: group.signMode,
+    videoFormat: group.videoFormat,
+    includeVideos: group.includeVideos,
+    includeCarousels: group.includeCarousels,
+    includeImages: group.includeImages,
+    autoGenerateEnabled: group.autoGenerateEnabled,
+    autoPostEnabled: group.autoPostEnabled,
+    logoAssetId: group.logoAssetId ?? null,
+    handleLabel: group.handleLabel,
+    websiteLabel: group.websiteLabel,
+    totalAccounts: group.accounts.length,
+    connectedAccounts,
+    warningAccounts,
+    errorAccounts,
+    unconfiguredAccounts,
+    generatedToday: stats.generatedToday,
+    upcomingScheduled: stats.upcomingScheduled,
+    publishedTotal: stats.publishedTotal,
+    publishedToday: stats.publishedToday,
+    failedCount: stats.failedCount,
+    skippedCount: stats.skippedCount,
+    lastError: stats.lastError,
+    lastPublishedAt: stats.lastPublishedAt,
+    readinessReady: group.readinessReady,
+    defaultSchedule: group.defaultSchedule || {},
+  };
+}
+
+export async function getBrandsSummary(db: AppDb): Promise<{
+  brands: BrandSummaryItem[];
+  legacyUnassignedCounts: { videos: number; carousels: number; accounts: number; queue: number };
+}> {
+  const [groups, legacyUnassignedCounts] = await Promise.all([
+    listBrandGroups(db),
+    getLegacyUnassignedCounts(db),
+  ]);
+  const todayIst = getNowIstParts().dateIst;
+
+  const brands: BrandSummaryItem[] = [];
+  for (const g of groups) {
+    const [vidToday, carToday, qStats, lastErrRow, lastPubRow] = await Promise.all([
+      db.get<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM render_jobs
+         WHERE brand_group_id = ? AND DATE(created_at AT TIME ZONE 'Asia/Kolkata') = ?::date`,
+        g.id,
+        todayIst
+      ),
+      db.get<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM image_carousels WHERE brand_group_id = ? AND date = ?`,
+        g.id,
+        todayIst
+      ),
+      db.get<{
+        upcoming: number | null;
+        pub_total: number | null;
+        pub_today: number | null;
+        failed: number | null;
+        skipped: number | null;
+      }>(
+        `SELECT
+           SUM(CASE WHEN status = 'SCHEDULED' THEN 1 ELSE 0 END) AS upcoming,
+           SUM(CASE WHEN status = 'PUBLISHED' THEN 1 ELSE 0 END) AS pub_total,
+           SUM(CASE WHEN status = 'PUBLISHED' AND scheduled_date_ist = ? THEN 1 ELSE 0 END) AS pub_today,
+           SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN status IN ('SKIPPED_CAP', 'CANCELLED') THEN 1 ELSE 0 END) AS skipped
+         FROM social_publish_queue
+         WHERE brand_group_id = ?`,
+        todayIst,
+        g.id
+      ),
+      db.get<{ message: string }>(
+        `SELECT message FROM automation_logs
+         WHERE brand_group_id = ? AND level = 'error'
+         ORDER BY id DESC LIMIT 1`,
+        g.id
+      ),
+      db.get<{ published_at: string }>(
+        `SELECT published_at FROM social_publish_queue
+         WHERE brand_group_id = ? AND status = 'PUBLISHED' AND published_at IS NOT NULL
+         ORDER BY published_at DESC LIMIT 1`,
+        g.id
+      ),
+    ]);
+
+    brands.push(
+      buildBrandSummary(g, {
+        generatedToday: Number(vidToday?.c || 0) + Number(carToday?.c || 0),
+        upcomingScheduled: Number(qStats?.upcoming || 0),
+        publishedTotal: Number(qStats?.pub_total || 0),
+        publishedToday: Number(qStats?.pub_today || 0),
+        failedCount: Number(qStats?.failed || 0),
+        skippedCount: Number(qStats?.skipped || 0),
+        lastError: lastErrRow?.message || null,
+        lastPublishedAt: lastPubRow?.published_at || null,
+      })
+    );
+  }
+
+  return { brands, legacyUnassignedCounts };
+}
+
+export async function getBrandDashboard(db: AppDb, brandId: number): Promise<BrandDashboardPayload | null> {
+  const { brands, legacyUnassignedCounts } = await getBrandsSummary(db);
+  const summary = brands.find((b) => b.id === brandId);
+  if (!summary) return null;
+
+  const groups = await listBrandGroups(db);
+  const group = groups.find((g) => g.id === brandId);
+  if (!group) return null;
+
+  const [upcomingQueue, recentErrors, rawGenJobs] = await Promise.all([
+    getPublishingCalendarOverview(db, { brandGroupId: brandId, status: 'SCHEDULED' }),
+    db.all<Record<string, unknown>>(
+      `SELECT id, level, category, message, account_id, created_at
+       FROM automation_logs
+       WHERE brand_group_id = ? AND level IN ('error', 'warn')
+       ORDER BY id DESC LIMIT 15`,
+      brandId
+    ),
+    db.all<{
+      id: number;
+      job_id: string;
+      status: string;
+      progress: number;
+      format: string;
+      theme: string;
+      input_manifest: string;
+      error_message: string | null;
+      generation_reason: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, job_id, status, progress, format, theme, input_manifest, error_message, generation_reason, created_at
+       FROM render_jobs
+       WHERE brand_group_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING', 'FAILED')
+       ORDER BY id DESC LIMIT 12`,
+      brandId
+    ),
+  ]);
+
+  const generatingQueue: BrandGeneratingJob[] = rawGenJobs.map((v) => {
+    let manifest: Record<string, unknown> = {};
+    try {
+      manifest = JSON.parse(typeof v.input_manifest === 'string' ? v.input_manifest : JSON.stringify(v.input_manifest || '{}'));
+    } catch {
+      manifest = {};
+    }
+    return {
+      id: v.id,
+      jobId: v.job_id,
+      title: String(manifest.title || `${String(manifest.contentType || 'Video').toUpperCase()} — ${v.theme}`),
+      contentType: String(manifest.contentType || 'rashifal'),
+      language: String(manifest.language || 'hi'),
+      format: v.format,
+      status: v.status,
+      progress: Number(v.progress ?? 0),
+      errorMessage: v.error_message || null,
+      generationReason: v.generation_reason || 'Queued video render',
+      createdAt: v.created_at,
+    };
+  });
+
+  const accounts: BrandAccountCard[] = group.accounts.map((acc) => ({
+    id: acc.id,
+    brandGroupId: acc.brandGroupId,
+    platform: acc.platform,
+    accountLabel: acc.accountLabel,
+    handle: acc.handle,
+    languageScope: acc.languageScope,
+    contentTypes: acc.contentTypes,
+    allowedFormats: acc.allowedFormats,
+    configured: acc.configured,
+    isEnabled: acc.isEnabled,
+    isPausedByHealth: acc.isPausedByHealth,
+    policyPaused: acc.policyPaused,
+    consecutiveFailures: acc.consecutiveFailures,
+    dailyCap: acc.dailyCap,
+    effectiveDailyCap: acc.effectiveDailyCap,
+    warmupEnabled: acc.warmupEnabled,
+    warmupStage: acc.warmupStage,
+    accountAgeDays: acc.accountAgeDays,
+    postsLast24h: acc.postsLast24h,
+    queuedCount: acc.queuedCount,
+    minIntervalMinutes: acc.minIntervalMinutes,
+    windowStartIst: acc.windowStartIst,
+    windowEndIst: acc.windowEndIst,
+    gcpProjectId: acc.gcpProjectId,
+    rateLimitUsagePct: acc.rateLimitUsagePct,
+    tokenDaysLeft: acc.tokenDaysLeft,
+    tokenAlertLevel: acc.tokenAlertLevel,
+    healthStatus: acc.healthStatus,
+    lastVerifiedAt: acc.lastVerifiedAt,
+    lastPublishedAt: acc.lastPublishedAt,
+    lastPublishedUrl: acc.lastPublishedUrl,
+    lastError: acc.lastError,
+    lastDiagnostics: acc.lastDiagnostics,
+    maskedHint: acc.maskedHint,
+  }));
+
+  return {
+    brand: summary,
+    accounts,
+    upcomingQueue: upcomingQueue.slice(0, 20),
+    generatingQueue,
+    recentErrors,
+    todayContentCount: summary.generatedToday,
+    legacyUnassignedCounts,
+  };
+}
+
+export async function getBrandUnifiedContent(
+  db: AppDb,
+  brandId: number,
+  options?: { kind?: 'all' | 'video' | 'image' | 'carousel' | 'script'; limit?: number }
+): Promise<{ items: BrandContentItem[] }> {
+  const brand = await db.get<{ id: number; name: string }>(`SELECT id, name FROM brand_groups WHERE id = ?`, brandId);
+  if (!brand) throw new Error('Brand not found.');
+
+  const kind = options?.kind || 'all';
+  const limit = Math.min(120, Math.max(10, options?.limit || 60));
+
+  const queueRows = await db.all<{
+    id: number;
+    job_id: string;
+    account_id: number | null;
+    account_label: string | null;
+    platform: string;
+    status: string;
+    approval_status: string;
+    dry_run: number | boolean;
+    scheduled_date_ist: string;
+    scheduled_for_utc: string;
+    published_at: string | null;
+    remote_url: string | null;
+    error_message: string | null;
+  }>(
+    `SELECT q.id, q.job_id, q.account_id, p.account_label, q.platform, q.status,
+            q.approval_status, q.dry_run, q.scheduled_date_ist, q.scheduled_for_utc,
+            q.published_at, q.remote_url, q.error_message
+     FROM social_publish_queue q
+     LEFT JOIN social_account_profiles p ON p.id = q.account_id
+     WHERE q.brand_group_id = ?
+     ORDER BY q.id DESC LIMIT 200`,
+    brandId
+  );
+
+  const destMap = new Map<string, BrandContentDestination[]>();
+  for (const q of queueRows) {
+    const dt = new Date(q.scheduled_for_utc);
+    const ist = getNowIstParts(dt);
+    const list = destMap.get(q.job_id) || [];
+    list.push({
+      queueId: q.id,
+      accountId: q.account_id,
+      accountLabel: q.account_label || `Account #${q.account_id ?? '-'}`,
+      platform: q.platform,
+      status: q.status,
+      approvalStatus: q.approval_status,
+      dryRun: Boolean(q.dry_run),
+      scheduledForUtc: q.scheduled_for_utc,
+      scheduledTimeIst: ist.timeIst,
+      scheduledDateIst: q.scheduled_date_ist || ist.dateIst,
+      publishedAt: q.published_at,
+      remoteUrl: q.remote_url,
+      errorMessage: q.error_message,
+    });
+    destMap.set(q.job_id, list);
+  }
+
+  const items: BrandContentItem[] = [];
+
+  const mediaExp = Math.floor(Date.now() / 1000) + 1800;
+
+  if (kind === 'all' || kind === 'video') {
+    const videos = await db.all<{
+      id: number;
+      job_id: string;
+      status: string;
+      progress: number;
+      error_message: string | null;
+      format: string;
+      theme: string;
+      input_manifest: string;
+      output_path: string | null;
+      generation_source: string | null;
+      generation_reason: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, job_id, status, progress, error_message, format, theme, input_manifest, output_path,
+              generation_source, generation_reason, created_at
+       FROM render_jobs
+       WHERE brand_group_id = ?
+       ORDER BY id DESC LIMIT ?`,
+      brandId,
+      limit
+    );
+    for (const v of videos) {
+      let manifest: Record<string, unknown> = {};
+      try {
+        manifest = JSON.parse(typeof v.input_manifest === 'string' ? v.input_manifest : JSON.stringify(v.input_manifest || '{}'));
+      } catch {
+        manifest = {};
+      }
+      const exists = Boolean(v.output_path && fs.existsSync(v.output_path));
+      const videoPreviewUrl = exists
+        ? `/public-media/${encodeURIComponent(v.job_id)}?exp=${mediaExp}&sig=${signPublicMediaToken(v.job_id, mediaExp)}`
+        : null;
+      items.push({
+        uid: `video_${v.job_id}`,
+        kind: 'video',
+        id: v.id,
+        jobId: v.job_id,
+        deckKey: null,
+        brandGroupId: brandId,
+        brandName: brand.name,
+        title: String(manifest.title || `${String(manifest.contentType || 'Video').toUpperCase()} — ${v.theme}`),
+        contentType: String(manifest.contentType || 'rashifal'),
+        language: String(manifest.language || 'hi'),
+        format: v.format,
+        slideCount: Number(manifest.slidesCount || 1),
+        previewUrl: videoPreviewUrl,
+        previewSlides: [],
+        downloadUrl: exists ? `/videos/${encodeURIComponent(v.job_id)}/download` : null,
+        fileExists: exists,
+        status: v.status,
+        progress: Number(v.progress ?? 0),
+        errorMessage:
+          v.error_message ||
+          (!exists && v.status === 'COMPLETED' ? 'Rendered MP4 file missing on disk.' : null),
+        approvalStatus: v.status,
+        generationSource: v.generation_source || 'manual_studio',
+        generationReason: v.generation_reason || 'Video render created in studio',
+        createdAt: v.created_at,
+        destinations: destMap.get(v.job_id) || [],
+      });
+    }
+  }
+
+  if (kind === 'all' || kind === 'image' || kind === 'carousel') {
+    const mediaTypeFilter = kind === 'all' ? '' : `AND media_type = '${kind}'`;
+    const decks = await db.all<{
+      id: number;
+      deck_key: string;
+      media_type: 'image' | 'carousel';
+      content_type: string;
+      language: string;
+      format: string;
+      title: string;
+      file_paths_json: string;
+      approval_status: string;
+      generation_source: string | null;
+      generation_reason: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, deck_key, media_type, content_type, language, format, title,
+              file_paths_json, approval_status, generation_source, generation_reason, created_at
+       FROM image_carousels
+       WHERE brand_group_id = ? ${mediaTypeFilter}
+       ORDER BY id DESC LIMIT ?`,
+      brandId,
+      limit
+    );
+    for (const d of decks) {
+      let paths: string[] = [];
+      try {
+        paths = typeof d.file_paths_json === 'string' ? JSON.parse(d.file_paths_json || '[]') : d.file_paths_json || [];
+      } catch {
+        paths = [];
+      }
+      const existingSlides: string[] = [];
+      paths.forEach((p, idx) => {
+        if (p && fs.existsSync(p)) {
+          const slideNum = idx + 1;
+          const relKey = `${d.deck_key}/${slideNum}`;
+          const sig = signPublicAssetToken(relKey, mediaExp);
+          existingSlides.push(`/public-media/carousel/${encodeURIComponent(d.deck_key)}/${slideNum}?exp=${mediaExp}&sig=${sig}`);
+        }
+      });
+      const exists = existingSlides.length > 0;
+      items.push({
+        uid: `${d.media_type}_${d.id}`,
+        kind: d.media_type,
+        id: d.id,
+        jobId: null,
+        deckKey: d.deck_key,
+        brandGroupId: brandId,
+        brandName: brand.name,
+        title: d.title,
+        contentType: d.content_type,
+        language: d.language,
+        format: d.format,
+        slideCount: Math.max(1, paths.length),
+        previewUrl: existingSlides[0] || null,
+        previewSlides: existingSlides,
+        downloadUrl: exists ? `/carousels/${encodeURIComponent(d.deck_key)}/slide/1` : null,
+        fileExists: exists,
+        status: d.approval_status,
+        progress: null,
+        errorMessage: !exists ? 'Generated PNG slide file missing on disk.' : null,
+        approvalStatus: d.approval_status,
+        generationSource: d.generation_source || 'manual_studio',
+        generationReason: d.generation_reason || `${d.media_type} created for ${d.content_type}`,
+        createdAt: d.created_at,
+        destinations: destMap.get(d.deck_key) || [],
+      });
+    }
+  }
+
+  if (kind === 'all' || kind === 'script') {
+    const scripts = await db.all<{
+      id: number;
+      content_type: string;
+      language: string;
+      title: string;
+      approval_status: string;
+      generation_source: string | null;
+      generation_reason: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, content_type, language, title, approval_status, generation_source, generation_reason, created_at
+       FROM daily_content
+       WHERE brand_group_id = ?
+       ORDER BY id DESC LIMIT ?`,
+      brandId,
+      limit
+    );
+    for (const s of scripts) {
+      items.push({
+        uid: `script_${s.id}`,
+        kind: 'script',
+        id: s.id,
+        jobId: null,
+        deckKey: null,
+        brandGroupId: brandId,
+        brandName: brand.name,
+        title: s.title,
+        contentType: s.content_type,
+        language: s.language,
+        format: 'text',
+        slideCount: 1,
+        previewUrl: null,
+        previewSlides: [],
+        downloadUrl: null,
+        fileExists: false,
+        status: s.approval_status,
+        progress: null,
+        errorMessage: null,
+        approvalStatus: s.approval_status,
+        generationSource: s.generation_source || 'manual_studio',
+        generationReason: s.generation_reason || 'Script generated in studio',
+        createdAt: s.created_at,
+        destinations: [],
+      });
+    }
+  }
+
+  items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return { items: items.slice(0, limit) };
+}
+
+function removeVideoJobArtifacts(jobId: string, outputPath: string | null | undefined): void {
+  if (outputPath) {
+    const safeOut = resolveConfinedPath(config.generatedDir, outputPath);
+    if (safeOut && fs.existsSync(safeOut)) {
+      fs.rmSync(safeOut, { force: true });
+    }
+  }
+  const safeTmp = resolveConfinedPath(config.temporaryDir, path.join(config.temporaryDir, jobId));
+  if (safeTmp && fs.existsSync(safeTmp)) {
+    fs.rmSync(safeTmp, { recursive: true, force: true });
+  }
+}
+
+function removeCarouselArtifacts(deckKey: string, filePathsJson: unknown): void {
+  let paths: string[] = [];
+  try {
+    paths = typeof filePathsJson === 'string' ? JSON.parse(filePathsJson || '[]') : Array.isArray(filePathsJson) ? (filePathsJson as string[]) : [];
+  } catch {
+    paths = [];
+  }
+  for (const p of paths) {
+    if (!p) continue;
+    const safeFile = resolveConfinedPath(config.carouselsDir, p);
+    if (safeFile && fs.existsSync(safeFile)) {
+      fs.rmSync(safeFile, { force: true });
+    }
+  }
+  if (deckKey) {
+    const safeDir = resolveConfinedPath(config.carouselsDir, path.join(config.carouselsDir, deckKey));
+    if (safeDir && fs.existsSync(safeDir)) {
+      fs.rmSync(safeDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function deleteBrandVideoJob(
+  db: AppDb,
+  jobId: string
+): Promise<{ deleted: boolean; brandGroupId: number | null; deletedQueueItems: number }> {
+  const row = await db.get<{ job_id: string; brand_group_id: number | null; output_path: string | null }>(
+    `SELECT job_id, brand_group_id, output_path FROM render_jobs WHERE job_id = ?`,
+    jobId
+  );
+  if (!row) {
+    return { deleted: false, brandGroupId: null, deletedQueueItems: 0 };
+  }
+  const qRes = await db.run(
+    `DELETE FROM social_publish_queue
+     WHERE job_id = ? AND status IN ('FAILED', 'CANCELLED', 'SKIPPED_CAP', 'SCHEDULED')`,
+    jobId
+  );
+  await db.run(`DELETE FROM render_jobs WHERE job_id = ?`, jobId);
+  removeVideoJobArtifacts(row.job_id, row.output_path);
+  return {
+    deleted: true,
+    brandGroupId: row.brand_group_id,
+    deletedQueueItems: Number(qRes.changes || 0),
+  };
+}
+
+export async function deleteCarouselDeckById(
+  db: AppDb,
+  deckId: number
+): Promise<{ deleted: boolean; brandGroupId: number | null; deletedQueueItems: number }> {
+  const row = await db.get<{
+    id: number;
+    deck_key: string;
+    brand_group_id: number | null;
+    file_paths_json: string;
+  }>(
+    `SELECT id, deck_key, brand_group_id, file_paths_json FROM image_carousels WHERE id = ?`,
+    deckId
+  );
+  if (!row) {
+    return { deleted: false, brandGroupId: null, deletedQueueItems: 0 };
+  }
+  const qRes = await db.run(
+    `DELETE FROM social_publish_queue
+     WHERE job_id = ? AND status IN ('FAILED', 'CANCELLED', 'SKIPPED_CAP', 'SCHEDULED')`,
+    row.deck_key
+  );
+  await db.run(`DELETE FROM image_carousels WHERE id = ?`, deckId);
+  removeCarouselArtifacts(row.deck_key, row.file_paths_json);
+  return {
+    deleted: true,
+    brandGroupId: row.brand_group_id,
+    deletedQueueItems: Number(qRes.changes || 0),
+  };
+}
+
+export async function deleteSocialQueueItem(
+  db: AppDb,
+  queueId: number
+): Promise<{ deleted: boolean; status?: string }> {
+  const row = await db.get<{ id: number; status: string }>(
+    `SELECT id, status FROM social_publish_queue WHERE id = ?`,
+    queueId
+  );
+  if (!row) return { deleted: false };
+  if (row.status === 'UPLOADING') {
+    throw new Error('Cannot delete a post while it is actively uploading.');
+  }
+  await db.run(`DELETE FROM social_publish_queue WHERE id = ?`, queueId);
+  return { deleted: true, status: row.status };
+}
+
+export async function clearBrandFailedItems(
+  db: AppDb,
+  brandId: number,
+  options?: { queueOnly?: boolean }
+): Promise<{ deletedVideos: number; deletedDecks: number; deletedQueueItems: number }> {
+  const brand = await db.get<{ id: number }>(`SELECT id FROM brand_groups WHERE id = ?`, brandId);
+  if (!brand) {
+    throw new Error('Brand not found.');
+  }
+
+  let deletedVideos = 0;
+  let deletedDecks = 0;
+
+  if (!options?.queueOnly) {
+    // 1. Delete failed/cancelled render jobs (or completed render jobs whose MP4 file is missing on disk) for this brand
+    const candidateVideos = await db.all<{
+      job_id: string;
+      status: string;
+      output_path: string | null;
+    }>(
+      `SELECT job_id, status, output_path
+       FROM render_jobs
+       WHERE brand_group_id = ?
+         AND status IN ('FAILED', 'CANCELLED', 'COMPLETED')`,
+      brandId
+    );
+    const failedVideoJobs = candidateVideos.filter((v) => {
+      if (v.status === 'FAILED' || v.status === 'CANCELLED') return true;
+      const safeOut = v.output_path ? resolveConfinedPath(config.generatedDir, v.output_path) : null;
+      return !safeOut || !fs.existsSync(safeOut);
+    });
+
+    for (const v of failedVideoJobs) {
+      const res = await db.run(`DELETE FROM render_jobs WHERE brand_group_id = ? AND job_id = ?`, brandId, v.job_id);
+      if (Number(res.changes || 0) > 0) {
+        deletedVideos += 1;
+        removeVideoJobArtifacts(v.job_id, v.output_path);
+      }
+    }
+
+    // 2. Delete rejected carousels/images (or decks whose PNG slide files are all missing on disk) for this brand
+    const candidateDecks = await db.all<{
+      id: number;
+      deck_key: string;
+      approval_status: string;
+      file_paths_json: string;
+    }>(
+      `SELECT id, deck_key, approval_status, file_paths_json
+       FROM image_carousels
+       WHERE brand_group_id = ?`,
+      brandId
+    );
+    const failedDecks = candidateDecks.filter((d) => {
+      if (d.approval_status === 'rejected') return true;
+      let paths: string[] = [];
+      try {
+        paths = typeof d.file_paths_json === 'string' ? JSON.parse(d.file_paths_json || '[]') : d.file_paths_json || [];
+      } catch {
+        paths = [];
+      }
+      const anyExists = paths.some((p) => Boolean(p && fs.existsSync(p)));
+      return !anyExists;
+    });
+
+    for (const d of failedDecks) {
+      const res = await db.run(`DELETE FROM image_carousels WHERE brand_group_id = ? AND id = ?`, brandId, d.id);
+      if (Number(res.changes || 0) > 0) {
+        deletedDecks += 1;
+        removeCarouselArtifacts(d.deck_key, d.file_paths_json);
+      }
+    }
+  }
+
+  // 3. Delete failed/cancelled queue posts strictly for this brand
+  const qRes = await db.run(
+    `DELETE FROM social_publish_queue
+     WHERE brand_group_id = ? AND status IN ('FAILED', 'CANCELLED')`,
+    brandId
+  );
+
+  return {
+    deletedVideos,
+    deletedDecks,
+    deletedQueueItems: Number(qRes.changes || 0),
+  };
+}
+
+

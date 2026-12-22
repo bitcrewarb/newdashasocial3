@@ -625,3 +625,89 @@ CREATE INDEX IF NOT EXISTS idx_pg_category_designs_cat ON category_designs (cate
 CREATE INDEX IF NOT EXISTS idx_pg_dosh_upay_brand ON dosh_upay_entries (brand_group_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_pg_vastu_rules_brand ON vastu_rules_entries (brand_group_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_pg_palmistry_brand ON palmistry_entries (brand_group_id, language, is_active);
+
+-- =============================================================================
+-- Additive v2 Migrations: Complete Brand Isolation, Provenance & Diagnostics
+-- =============================================================================
+ALTER TABLE brand_groups
+  ADD COLUMN IF NOT EXISTS logo_asset_id BIGINT,
+  ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS default_schedule_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE social_account_profiles
+  ADD COLUMN IF NOT EXISTS last_published_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS last_diagnostics_json JSONB;
+
+ALTER TABLE render_jobs
+  ADD COLUMN IF NOT EXISTS brand_group_id BIGINT,
+  ADD COLUMN IF NOT EXISTS generation_source TEXT NOT NULL DEFAULT 'manual_studio',
+  ADD COLUMN IF NOT EXISTS generation_reason TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE media_assets
+  ADD COLUMN IF NOT EXISTS brand_group_id BIGINT,
+  ADD COLUMN IF NOT EXISTS generation_source TEXT NOT NULL DEFAULT 'manual_studio',
+  ADD COLUMN IF NOT EXISTS generation_reason TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE daily_content
+  ADD COLUMN IF NOT EXISTS brand_group_id BIGINT,
+  ADD COLUMN IF NOT EXISTS generation_source TEXT NOT NULL DEFAULT 'manual_studio',
+  ADD COLUMN IF NOT EXISTS generation_reason TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE image_carousels
+  ADD COLUMN IF NOT EXISTS generation_source TEXT NOT NULL DEFAULT 'manual_studio',
+  ADD COLUMN IF NOT EXISTS generation_reason TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE automation_logs
+  ADD COLUMN IF NOT EXISTS brand_group_id BIGINT;
+
+ALTER TABLE publish_attempts
+  ADD COLUMN IF NOT EXISTS brand_group_id BIGINT;
+
+ALTER TABLE automation_runs
+  ADD COLUMN IF NOT EXISTS brand_group_id BIGINT;
+
+CREATE INDEX IF NOT EXISTS idx_pg_render_jobs_brand ON render_jobs (brand_group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_media_assets_brand ON media_assets (brand_group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_daily_content_brand ON daily_content (brand_group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_carousels_brand ON image_carousels (brand_group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_social_queue_brand ON social_publish_queue (brand_group_id, status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_pg_automation_logs_brand ON automation_logs (brand_group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_publish_attempts_brand ON publish_attempts (brand_group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_automation_runs_brand ON automation_runs (brand_group_id, started_at DESC);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_render_jobs_brand_group') THEN
+    ALTER TABLE render_jobs ADD CONSTRAINT fk_render_jobs_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_media_assets_brand_group') THEN
+    ALTER TABLE media_assets ADD CONSTRAINT fk_media_assets_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_daily_content_brand_group') THEN
+    ALTER TABLE daily_content ADD CONSTRAINT fk_daily_content_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_image_carousels_brand_group') THEN
+    ALTER TABLE image_carousels ADD CONSTRAINT fk_image_carousels_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_social_queue_brand_group') THEN
+    ALTER TABLE social_publish_queue ADD CONSTRAINT fk_social_queue_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_automation_logs_brand_group') THEN
+    ALTER TABLE automation_logs ADD CONSTRAINT fk_automation_logs_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_publish_attempts_brand_group') THEN
+    ALTER TABLE publish_attempts ADD CONSTRAINT fk_publish_attempts_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_automation_runs_brand_group') THEN
+    ALTER TABLE automation_runs ADD CONSTRAINT fk_automation_runs_brand_group
+      FOREIGN KEY (brand_group_id) REFERENCES brand_groups(id) ON DELETE SET NULL;
+  END IF;
+END $$;
+

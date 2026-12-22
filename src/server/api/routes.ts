@@ -121,11 +121,18 @@ import {
 import { getEphemerisBackendStatus, runEphemerisCrossValidation } from '../engines/ephemeris_backend';
 import {
   bulkUpdateSocialProfiles,
+  clearBrandFailedItems,
   clearSocialProfilePolicyLock,
   computeStaggeredIstSlot,
   deleteBrandGroup,
+  deleteBrandVideoJob,
+  deleteCarouselDeckById,
   deleteSocialProfile,
+  deleteSocialQueueItem,
   getAutopilotConfig,
+  getBrandDashboard,
+  getBrandsSummary,
+  getBrandUnifiedContent,
   getFleetHealthMatrix,
   getNowIstParts,
   getPublishingCalendarOverview,
@@ -137,7 +144,9 @@ import {
   listSocialProfiles,
   logAutomationEvent,
   processAutopilotQueue,
+  publishSocialQueueItemNow,
   queueDeckToMatchingAccounts,
+  queueVideoToMatchingAccounts,
   resetSocialProfileHealth,
   runDailyAutopilotGeneration,
   saveAutopilotConfig,
@@ -182,6 +191,7 @@ import {
   listDeadLetterJobs,
   recoverStaleQueueLeases,
   requeueDeadLetterJob,
+  workerPool,
 } from '../services/worker_pool_service';
 import {
   getMediaRetentionConfig,
@@ -206,7 +216,9 @@ import {
 import {
   buildRichSlidesForContent,
   cancelBrandBatchJobs,
+  getBatchQueueDiagnostics,
   processDueSocialQueue,
+  recoverQueuedRenderJobs,
   resolveTripleRashiSlugs,
   scheduleVideoToSocialQueue,
   startDailyVideoBatch,
@@ -1530,6 +1542,8 @@ export function createApiRouter(): Router {
       logoAssetId: z.number().int().nullable().optional(),
       presenterEnabled: z.boolean().optional(),
       presenterAssetId: z.number().int().nullable().optional(),
+      brandGroupId: z.number().int().positive().nullable().optional(),
+      generationReason: z.string().max(240).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1618,53 +1632,72 @@ export function createApiRouter(): Router {
       slidesCount: built.slides.length,
     };
 
+    const generationReason =
+      d.generationReason ||
+      `Manual render in Video Studio (${d.contentType} · ${resolvedSignSlug} · ${d.language.toUpperCase()})`;
     await db.run(
-      `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?)`,
+      `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest, brand_group_id, generation_source, generation_reason)
+       VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?, ?, 'manual_studio', ?)`,
       jobId,
       d.format,
       effectiveThemeName,
-      JSON.stringify(inputManifest)
+      JSON.stringify(inputManifest),
+      d.brandGroupId ?? null,
+      generationReason
     );
 
     await recordAuditLog(req.user!.id, 'VIDEO_RENDER_QUEUED', 'render_job', jobId, inputManifest);
 
-    setImmediate(() => {
-      renderVideoJob(db, {
-        jobId,
-        title: built.title,
-        format: d.format as VideoFormat,
-        themeName: effectiveThemeName,
-        templateId: resolvedTemplate.id,
-        animationPresetId: resolvedAnim.id,
-        frameStyle: d.frameStyle as FrameStyleId | undefined,
-        fps: d.fps,
-        slides: built.slides,
-        language: d.language,
-        includeAudio: d.includeAudio,
-        includeBgm: d.includeBgm ?? true,
-        voiceProvider: d.voiceProvider === 'manual_upload' && voiceAssetPath ? 'synthetic_tanpura_bed' : d.voiceProvider,
-        voiceAssetPath,
-        voiceSpeed: d.voiceSpeed,
-        voicePitch: d.voicePitch,
-        voiceTone: d.voiceTone as VoiceToneId,
-        subtitlesSrt: built.subtitlesSrt,
-        burnSubtitles: d.burnSubtitles,
-        enableMotionEffects: d.enableMotionEffects,
-        enableParticles: d.enableParticles,
-        enableDynamicFrame: d.enableDynamicFrame,
-        watermarkEnabled: d.watermarkEnabled,
-        watermarkPosition: d.watermarkPosition,
-        watermarkOpacity: d.watermarkOpacity,
-        watermarkScale: d.watermarkScale,
-        logoAssetId: d.logoAssetId,
-        presenterEnabled: d.presenterEnabled ?? designPrefs.presenterEnabled,
-        presenterAssetId: d.presenterAssetId !== undefined ? d.presenterAssetId : designPrefs.presenterAssetId,
-        outputFileName: `${resolvedSignSlug}_${d.format}_${jobId}.mp4`,
-      }).catch(() => {
-        // Error captured inside render_jobs table
+    void workerPool
+      .runInLane('render', async () => {
+        await renderVideoJob(db, {
+          jobId,
+          title: built.title,
+          format: d.format as VideoFormat,
+          themeName: effectiveThemeName,
+          templateId: resolvedTemplate.id,
+          animationPresetId: resolvedAnim.id,
+          frameStyle: d.frameStyle as FrameStyleId | undefined,
+          fps: d.fps,
+          slides: built.slides,
+          language: d.language,
+          includeAudio: d.includeAudio,
+          includeBgm: d.includeBgm ?? true,
+          voiceProvider: d.voiceProvider === 'manual_upload' && voiceAssetPath ? 'synthetic_tanpura_bed' : d.voiceProvider,
+          voiceAssetPath,
+          voiceSpeed: d.voiceSpeed,
+          voicePitch: d.voicePitch,
+          voiceTone: d.voiceTone as VoiceToneId,
+          subtitlesSrt: built.subtitlesSrt,
+          burnSubtitles: d.burnSubtitles,
+          enableMotionEffects: d.enableMotionEffects,
+          enableParticles: d.enableParticles,
+          enableDynamicFrame: d.enableDynamicFrame,
+          watermarkEnabled: d.watermarkEnabled,
+          watermarkPosition: d.watermarkPosition,
+          watermarkOpacity: d.watermarkOpacity,
+          watermarkScale: d.watermarkScale,
+          logoAssetId: d.logoAssetId,
+          presenterEnabled: d.presenterEnabled ?? designPrefs.presenterEnabled,
+          presenterAssetId: d.presenterAssetId !== undefined ? d.presenterAssetId : designPrefs.presenterAssetId,
+          outputFileName: `${resolvedSignSlug}_${d.format}_${jobId}.mp4`,
+        });
+      })
+      .catch(async (err) => {
+        try {
+          await db.run(
+            `UPDATE render_jobs
+             SET status = 'FAILED',
+                 error_message = COALESCE(error_message, ?),
+                 completed_at = COALESCE(completed_at, datetime('now'))
+             WHERE job_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`,
+            err instanceof Error ? err.message : 'MP4 render failed.',
+            jobId
+          );
+        } catch {
+          // ignore DB fallback write errors
+        }
       });
-    });
 
     res.status(202).json({
       jobId,
@@ -1756,6 +1789,35 @@ export function createApiRouter(): Router {
     const killed = abortRenderJobProcess(req.params.jobId);
     await recordAuditLog(req.user!.id, 'VIDEO_RENDER_CANCELLED', 'render_job', req.params.jobId, { killed });
     res.json({ ok: info.changes > 0 || killed, killed });
+  });
+
+  router.post('/videos/recover-queued', async (_req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const recoveredCount = await recoverQueuedRenderJobs(db);
+    res.json({
+      recoveredCount,
+      queue: getBatchQueueDiagnostics(),
+    });
+  });
+
+  router.delete('/videos/jobs/:jobId', requireAdmin, async (req: AuthedRequest, res) => {
+    const { jobId } = req.params;
+    if (!jobId || jobId.length > 120) {
+      res.status(400).json({ error: 'Invalid video job ID.' });
+      return;
+    }
+    abortRenderJobProcess(jobId);
+    const db = getAppDb();
+    const result = await deleteBrandVideoJob(db, jobId);
+    if (!result.deleted) {
+      res.status(404).json({ error: 'Video job not found.' });
+      return;
+    }
+    await recordAuditLog(req.user!.id, 'VIDEO_RENDER_DELETED', 'render_jobs', jobId, {
+      brandGroupId: result.brandGroupId,
+      deletedQueueItems: result.deletedQueueItems,
+    });
+    res.json({ ok: true, jobId, deletedQueueItems: result.deletedQueueItems });
   });
 
   router.get('/videos/:jobId/playback-url', async (req, res) => {
@@ -2694,15 +2756,34 @@ export function createApiRouter(): Router {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  router.get('/social/queue', async (_req, res) => {
+  router.get('/social/queue', async (req, res) => {
     const db = getAppDb();
+    const rawBrandId = req.query.brandGroupId;
+    const brandGroupId = rawBrandId ? Number(rawBrandId) : undefined;
+    const rawLimit = Number(req.query.limit) || 100;
+    const limit = Math.min(250, Math.max(10, rawLimit));
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (brandGroupId && Number.isInteger(brandGroupId) && brandGroupId > 0) {
+      where.push('q.brand_group_id = ?');
+      args.push(brandGroupId);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const queue = await db.all(
-      'SELECT * FROM social_publish_queue ORDER BY created_at DESC, scheduled_for_utc ASC LIMIT 100'
+      `SELECT q.*, bg.name AS brand_name, p.account_label, p.handle AS account_handle
+       FROM social_publish_queue q
+       LEFT JOIN brand_groups bg ON bg.id = q.brand_group_id
+       LEFT JOIN social_account_profiles p ON p.id = q.account_id
+       ${whereSql}
+       ORDER BY q.created_at DESC, q.scheduled_for_utc ASC
+       LIMIT ?`,
+      ...args,
+      limit
     );
     res.json({ queue });
   });
 
-  router.post('/social/queue', async (req: AuthedRequest, res) => {
+  router.post('/social/queue', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       jobId: z.string().min(3),
       platforms: z.array(z.enum(['youtube', 'instagram', 'facebook', 'twitter'])).optional(),
@@ -2723,6 +2804,87 @@ export function createApiRouter(): Router {
     res.json(out);
   });
 
+  router.post('/social/queue/video', requireAdmin, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      jobId: z.string().min(3),
+      brandGroupId: z.number().int().positive().nullable().optional(),
+      accountIds: z.array(z.number().int().positive()).optional(),
+      dateIst: z.string().optional(),
+      dryRun: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid video schedule request.', details: parsed.error.flatten() });
+      return;
+    }
+    const db = getAppDb();
+    const job = await db.get<{
+      job_id: string;
+      status: string;
+      format: string | null;
+      output_path: string | null;
+      input_manifest: string | null;
+      brand_group_id: number | null;
+    }>(
+      `SELECT job_id, status, format, output_path, input_manifest, brand_group_id
+       FROM render_jobs
+       WHERE job_id = ? LIMIT 1`,
+      parsed.data.jobId
+    );
+    if (!job) {
+      res.status(404).json({ error: 'Render job not found.' });
+      return;
+    }
+    if (job.status !== 'COMPLETED' || !job.output_path) {
+      res.status(409).json({ error: 'Video must finish rendering before it can be scheduled.' });
+      return;
+    }
+    let manifest: Record<string, unknown> = {};
+    try {
+      manifest =
+        typeof job.input_manifest === 'string'
+          ? JSON.parse(job.input_manifest || '{}')
+          : ((job.input_manifest as unknown as Record<string, unknown>) || {});
+    } catch {
+      manifest = {};
+    }
+    const contentTypeRaw = String(manifest.contentType || 'rashifal');
+    const contentType = (['panchang', 'rashifal', 'numerology', 'knowledge', 'dosh_upay', 'vastu', 'palmistry'].includes(contentTypeRaw)
+      ? contentTypeRaw
+      : 'rashifal') as 'panchang' | 'rashifal' | 'numerology' | 'knowledge' | 'dosh_upay' | 'vastu' | 'palmistry';
+    const langRaw = String(manifest.language || 'hi');
+    const language = (['hi', 'en', 'common'].includes(langRaw) ? langRaw : 'hi') as 'hi' | 'en' | 'common';
+    const formatRaw = String(job.format || 'vertical');
+    const format = (['vertical', 'landscape', 'square'].includes(formatRaw) ? formatRaw : 'vertical') as 'vertical' | 'landscape' | 'square';
+    const signOrNumber = String(manifest.signOrNumber || 'daily');
+    const effectiveBrandGroupId = parsed.data.brandGroupId ?? job.brand_group_id ?? null;
+    const title = `${contentType.replace(/_/g, ' ').toUpperCase()} — ${signOrNumber} (${language.toUpperCase()})`;
+    const caption = `Daily ${contentType.replace(/_/g, ' ')} update for ${signOrNumber}.`;
+    const hashtags = `#Dashamarg #${contentType.replace(/_/g, '')}`;
+
+    const out = await queueVideoToMatchingAccounts(db, {
+      jobId: job.job_id,
+      contentType,
+      signOrNumber,
+      language,
+      format,
+      title,
+      caption,
+      hashtags,
+      mediaPath: job.output_path,
+      dateIst: parsed.data.dateIst || (typeof manifest.date === 'string' ? manifest.date : undefined),
+      dryRun: parsed.data.dryRun,
+      accountIds: parsed.data.accountIds,
+      brandGroupId: effectiveBrandGroupId,
+    });
+    await recordAuditLog(req.user!.id, 'SOCIAL_VIDEO_SCHEDULED', 'social_publish_queue', job.job_id, {
+      brandGroupId: effectiveBrandGroupId,
+      scheduledCount: out.scheduledCount,
+      skippedCount: out.skippedReasons?.length || 0,
+    });
+    res.json(out);
+  });
+
   router.post('/social/queue/process', requireAdmin, async (req: AuthedRequest, res) => {
     const db = getAppDb();
     const result = await processDueSocialQueue(db, 10);
@@ -2730,14 +2892,78 @@ export function createApiRouter(): Router {
     res.json(result);
   });
 
-  router.post('/social/queue/:id/cancel', async (req: AuthedRequest, res) => {
+  router.post('/social/queue/:id/cancel', requireAdmin, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid queue item ID.' });
+      return;
+    }
     const db = getAppDb();
+    const existing = await db.get<{ id: number; status: string }>(
+      `SELECT id, status FROM social_publish_queue WHERE id = ?`,
+      id
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Queue item not found.' });
+      return;
+    }
+    if (existing.status !== 'SCHEDULED') {
+      res.status(409).json({ error: `Cannot cancel item with status "${existing.status}".` });
+      return;
+    }
     const info = await db.run(
       `UPDATE social_publish_queue SET status = 'CANCELLED' WHERE id = ? AND status = 'SCHEDULED'`,
-      Number(req.params.id)
+      id
     );
-    await recordAuditLog(req.user!.id, 'SOCIAL_POST_CANCELLED', 'social_publish_queue', req.params.id);
+    await recordAuditLog(req.user!.id, 'SOCIAL_POST_CANCELLED', 'social_publish_queue', String(id));
     res.json({ ok: info.changes > 0 });
+  });
+
+  router.post('/social/queue/:id/publish-now', requireAdmin, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid queue item ID.' });
+      return;
+    }
+    try {
+      const result = await publishSocialQueueItemNow(getAppDb(), id);
+      if (!result.found) {
+        res.status(404).json({ error: result.errorMessage || 'Queue item not found.' });
+        return;
+      }
+      await recordAuditLog(req.user!.id, 'SOCIAL_POST_INSTANT_PUBLISHED', 'social_publish_queue', String(id), {
+        ok: result.ok,
+        status: result.status,
+        outcome: result.outcome,
+        dryRun: result.dryRun,
+        remoteUrl: result.remoteUrl,
+        errorMessage: result.errorMessage,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Instant publish failed.' });
+    }
+  });
+
+  router.delete('/social/queue/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid queue item ID.' });
+      return;
+    }
+    try {
+      const result = await deleteSocialQueueItem(getAppDb(), id);
+      if (!result.deleted) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+      await recordAuditLog(req.user!.id, 'SOCIAL_QUEUE_ITEM_DELETED', 'social_publish_queue', String(id), {
+        previousStatus: result.status,
+      });
+      res.json({ ok: true, id });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Cannot delete queue item.' });
+    }
   });
 
   // ---------------- BRANDING & VIDEO WATERMARK ----------------
@@ -3091,7 +3317,16 @@ export function createApiRouter(): Router {
   router.get('/carousels', async (req, res) => {
     const db = getAppDb();
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
-    res.json({ items: await listCarouselDecks(db, limit) });
+    const rawBrandId = req.query.brandGroupId;
+    const brandGroupId = rawBrandId ? Number(rawBrandId) : undefined;
+    const items = await listCarouselDecks(db, {
+      limit,
+      brandGroupId: brandGroupId && Number.isInteger(brandGroupId) && brandGroupId > 0 ? brandGroupId : undefined,
+      date: typeof req.query.date === 'string' ? req.query.date : undefined,
+      language: typeof req.query.language === 'string' ? req.query.language : undefined,
+      contentType: typeof req.query.contentType === 'string' ? req.query.contentType : undefined,
+    });
+    res.json({ items });
   });
 
   router.post('/carousels/generate', async (req: AuthedRequest, res) => {
@@ -3105,6 +3340,8 @@ export function createApiRouter(): Router {
       format: z.enum(['4:5', '1:1', '16:9']).default('4:5'),
       themeId: z.string().min(2).max(64).default('vedic_broadcast_reel'),
       knowledgeEntryKey: z.string().optional(),
+      brandGroupId: z.number().int().positive().nullable().optional(),
+      generationReason: z.string().max(240).optional(),
     });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
@@ -3123,12 +3360,18 @@ export function createApiRouter(): Router {
         language: parsed.data.language as CarouselLanguage,
         format: parsed.data.format as CarouselFormatId,
         themeId: parsed.data.themeId as CarouselThemeId,
+        brandGroupId: parsed.data.brandGroupId ?? null,
+        generationSource: 'manual_studio',
+        generationReason:
+          parsed.data.generationReason ||
+          `Manual generation in Carousel Studio (${parsed.data.mediaType} · ${parsed.data.contentType} · ${parsed.data.language.toUpperCase()})`,
       });
       await recordAuditLog(req.user!.id, 'CAROUSEL_GENERATED', 'image_carousels', String(deck.id), {
         mediaType: deck.mediaType,
         contentType: deck.contentType,
         language: deck.language,
         slideCount: deck.slideCount,
+        brandGroupId: parsed.data.brandGroupId ?? null,
       });
       res.status(201).json({ deck });
     } catch (err) {
@@ -3188,8 +3431,12 @@ export function createApiRouter(): Router {
     res.sendFile(safePath);
   });
 
-  router.post('/carousels/:id/approval', async (req: AuthedRequest, res) => {
+  router.post('/carousels/:id/approval', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid carousel ID.' });
+      return;
+    }
     const schema = z.object({ approvalStatus: z.enum(['pending_review', 'approved', 'rejected']) });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
@@ -3197,15 +3444,33 @@ export function createApiRouter(): Router {
       return;
     }
     const db = getAppDb();
-    await db.run(`UPDATE image_carousels SET approval_status = ? WHERE id = ?`, parsed.data.approvalStatus, id);
+    const info = await db.run(`UPDATE image_carousels SET approval_status = ? WHERE id = ?`, parsed.data.approvalStatus, id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Carousel deck not found.' });
+      return;
+    }
+    await recordAuditLog(req.user!.id, 'CAROUSEL_APPROVAL_UPDATED', 'image_carousels', String(id), {
+      approvalStatus: parsed.data.approvalStatus,
+    });
     res.json({ ok: true, id, approvalStatus: parsed.data.approvalStatus });
   });
 
-  router.delete('/carousels/:id', requireAdmin, async (req, res) => {
+  router.delete('/carousels/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    const db = getAppDb();
-    await db.run(`DELETE FROM image_carousels WHERE id = ?`, id);
-    res.json({ ok: true });
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid carousel ID.' });
+      return;
+    }
+    const result = await deleteCarouselDeckById(getAppDb(), id);
+    if (!result.deleted) {
+      res.status(404).json({ error: 'Carousel deck not found.' });
+      return;
+    }
+    await recordAuditLog(req.user!.id, 'CAROUSEL_DELETED', 'image_carousels', String(id), {
+      brandGroupId: result.brandGroupId,
+      deletedQueueItems: result.deletedQueueItems,
+    });
+    res.json({ ok: true, id, deletedQueueItems: result.deletedQueueItems });
   });
 
   // ---------------- KNOWLEDGE LIBRARY (CURATED, ZERO AI) ----------------
@@ -3610,6 +3875,108 @@ export function createApiRouter(): Router {
     res.json({ ok: true, readiness: await getBrandReadinessSummary(db, id) });
   });
 
+  // ---------------- UNIFIED BRAND WORKSPACE APIS ----------------
+  router.get('/brands/summary', async (_req, res) => {
+    const db = getAppDb();
+    res.json(await getBrandsSummary(db));
+  });
+
+  router.get('/brands/:id/dashboard', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Brand ID.' });
+      return;
+    }
+    const payload = await getBrandDashboard(getAppDb(), id);
+    if (!payload) {
+      res.status(404).json({ error: 'Brand not found.' });
+      return;
+    }
+    res.json(payload);
+  });
+
+  router.get('/brands/:id/content', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Brand ID.' });
+      return;
+    }
+    const rawKind = typeof req.query.kind === 'string' ? req.query.kind : 'all';
+    const kind = (['all', 'video', 'image', 'carousel', 'script'].includes(rawKind) ? rawKind : 'all') as
+      | 'all'
+      | 'video'
+      | 'image'
+      | 'carousel'
+      | 'script';
+    const limit = Math.min(120, Math.max(10, Number(req.query.limit) || 60));
+    try {
+      res.json(await getBrandUnifiedContent(getAppDb(), id, { kind, limit }));
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Brand not found.' });
+    }
+  });
+
+  router.post('/brands/:id/content/clear-failed', requireAdmin, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Brand ID.' });
+      return;
+    }
+    const queueOnly = Boolean(req.body && typeof req.body === 'object' && req.body.queueOnly === true);
+    try {
+      const result = await clearBrandFailedItems(getAppDb(), id, { queueOnly });
+      await recordAuditLog(req.user!.id, 'BRAND_FAILED_CONTENT_CLEARED', 'brand_groups', String(id), {
+        ...result,
+        queueOnly,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Brand not found.' });
+    }
+  });
+
+  router.post('/brands/:id/logo', requireAdmin, upload.single('logo'), async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Brand ID.' });
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({ error: 'Valid logo image (.png, .jpg, .jpeg, .webp) is required.' });
+      return;
+    }
+    const tmpPath = req.file.path;
+    try {
+      const db = getAppDb();
+      const brand = await db.get<{ id: number; name: string }>(`SELECT id, name FROM brand_groups WHERE id = ?`, id);
+      if (!brand) {
+        res.status(404).json({ error: 'Brand not found.' });
+        return;
+      }
+      const saved = await saveUploadedBrandLogo(db, {
+        tempFilePath: tmpPath,
+        originalName: req.file.originalname,
+        title: `${brand.name} Logo`,
+        activateAsDefault: false,
+      });
+      await db.run(`UPDATE brand_groups SET logo_asset_id = ? WHERE id = ?`, saved.id, id);
+      await recordAuditLog(req.user!.id, 'BRAND_LOGO_UPLOADED', 'brand_groups', String(id), {
+        logoAssetId: saved.id,
+      });
+      res.status(201).json({ ok: true, brandId: id, logoAssetId: saved.id, logo: saved });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Brand logo upload failed.' });
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  });
+
   // ---------------- BRAND SETS (MAIN IDs: dashamargrashifal, etc.) ----------------
   router.get('/social/brand-groups', async (_req, res) => {
     const db = getAppDb();
@@ -3619,6 +3986,15 @@ export function createApiRouter(): Router {
   router.post('/social/brand-groups', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().min(1).max(80),
+      description: z.string().max(400).optional(),
+      defaultSchedule: z
+        .object({
+          windowStartIst: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+          windowEndIst: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+          dailyPostTarget: z.number().int().min(1).max(20).optional(),
+          timezone: z.string().max(64).optional(),
+        })
+        .optional(),
       languageScope: z.enum(['hi', 'en', 'common']).default('hi'),
       contentTypes: z.array(z.enum(['panchang', 'rashifal', 'numerology', 'knowledge', 'dosh_upay', 'vastu', 'palmistry'])).min(1).default(['panchang', 'rashifal', 'numerology', 'knowledge']),
       signMode: z.enum(['top3', 'all12', 'triple4', 'none']).default('triple4'),
@@ -3669,6 +4045,15 @@ export function createApiRouter(): Router {
     const id = Number(req.params.id);
     const schema = z.object({
       name: z.string().min(1).max(80),
+      description: z.string().max(400).optional(),
+      defaultSchedule: z
+        .object({
+          windowStartIst: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+          windowEndIst: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+          dailyPostTarget: z.number().int().min(1).max(20).optional(),
+          timezone: z.string().max(64).optional(),
+        })
+        .optional(),
       languageScope: z.enum(['hi', 'en', 'common']).default('hi'),
       contentTypes: z.array(z.enum(['panchang', 'rashifal', 'numerology', 'knowledge', 'dosh_upay', 'vastu', 'palmistry'])).min(1).default(['panchang', 'rashifal', 'numerology', 'knowledge']),
       signMode: z.enum(['top3', 'all12', 'triple4', 'none']).default('triple4'),
@@ -3931,12 +4316,27 @@ export function createApiRouter(): Router {
     res.json({ ok: true, id, approvalStatus: parsed.data.approvalStatus });
   });
 
-  router.post('/social/queue/bulk-approve', requireAdmin, async (_req, res) => {
+  router.post('/social/queue/bulk-approve', requireAdmin, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      brandGroupId: z.number().int().positive().optional(),
+      scope: z.enum(['brand', 'all']).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    const brandGroupId = parsed.success ? parsed.data.brandGroupId : undefined;
     const db = getAppDb();
-    const info = await db.run(
-      `UPDATE social_publish_queue SET approval_status = 'approved' WHERE status = 'SCHEDULED' AND approval_status = 'pending_review'`
-    );
-    res.json({ ok: true, approvedCount: info.changes });
+    const info = brandGroupId
+      ? await db.run(
+          `UPDATE social_publish_queue SET approval_status = 'approved' WHERE status = 'SCHEDULED' AND approval_status = 'pending_review' AND brand_group_id = ?`,
+          brandGroupId
+        )
+      : await db.run(
+          `UPDATE social_publish_queue SET approval_status = 'approved' WHERE status = 'SCHEDULED' AND approval_status = 'pending_review'`
+        );
+    await recordAuditLog(req.user!.id, 'SOCIAL_QUEUE_BULK_APPROVED', 'social_publish_queue', brandGroupId ? String(brandGroupId) : 'all', {
+      approvedCount: info.changes,
+      brandGroupId: brandGroupId ?? null,
+    });
+    res.json({ ok: true, approvedCount: info.changes, brandGroupId: brandGroupId ?? null });
   });
 
   // ---------------- AUTO-PILOT CONTROLS, CALENDAR, LOGS & EPHEMERIS ----------------
@@ -4036,15 +4436,43 @@ export function createApiRouter(): Router {
 
   router.get('/autopilot/logs', async (req, res) => {
     const limit = Math.min(300, Math.max(10, Number(req.query.limit) || 100));
-    res.json({ logs: await listAutomationLogs(getAppDb(), limit) });
+    const rawBrandId = req.query.brandGroupId;
+    const brandGroupId = rawBrandId ? Number(rawBrandId) : undefined;
+    const rawAccountId = req.query.accountId;
+    const accountId = rawAccountId ? Number(rawAccountId) : undefined;
+    res.json({
+      logs: await listAutomationLogs(getAppDb(), limit, {
+        brandGroupId: brandGroupId && Number.isInteger(brandGroupId) && brandGroupId > 0 ? brandGroupId : undefined,
+        accountId: accountId && Number.isInteger(accountId) && accountId > 0 ? accountId : undefined,
+        level: typeof req.query.level === 'string' && req.query.level ? req.query.level : undefined,
+        category: typeof req.query.category === 'string' && req.query.category ? req.query.category : undefined,
+      }),
+    });
   });
 
-  router.get('/autopilot/runs', async (_req, res) => {
-    res.json({ runs: await listAutomationRuns(getAppDb(), 30) });
+  router.get('/autopilot/runs', async (req, res) => {
+    const rawBrandId = req.query.brandGroupId;
+    const brandGroupId = rawBrandId ? Number(rawBrandId) : undefined;
+    const limit = Math.min(100, Math.max(5, Number(req.query.limit) || 30));
+    res.json({
+      runs: await listAutomationRuns(
+        getAppDb(),
+        limit,
+        brandGroupId && Number.isInteger(brandGroupId) && brandGroupId > 0 ? brandGroupId : undefined
+      ),
+    });
   });
 
-  router.get('/autopilot/calendar', async (_req, res) => {
-    res.json({ items: await getPublishingCalendarOverview(getAppDb()) });
+  router.get('/autopilot/calendar', async (req, res) => {
+    const rawBrandId = req.query.brandGroupId;
+    const brandGroupId = rawBrandId ? Number(rawBrandId) : undefined;
+    res.json({
+      items: await getPublishingCalendarOverview(getAppDb(), {
+        brandGroupId: brandGroupId && Number.isInteger(brandGroupId) && brandGroupId > 0 ? brandGroupId : undefined,
+        status: typeof req.query.status === 'string' && req.query.status ? req.query.status : undefined,
+        platform: typeof req.query.platform === 'string' && req.query.platform ? req.query.platform : undefined,
+      }),
+    });
   });
 
   router.get('/autopilot/quota', async (_req, res) => {
@@ -4212,6 +4640,7 @@ export function createApiRouter(): Router {
       mode: typeof q.mode === 'string' ? q.mode : undefined,
       platform: typeof q.platform === 'string' ? q.platform : undefined,
       accountId: typeof q.accountId === 'string' && q.accountId ? Number(q.accountId) : undefined,
+      brandGroupId: typeof q.brandGroupId === 'string' && q.brandGroupId ? Number(q.brandGroupId) : undefined,
       status: typeof q.status === 'string' ? q.status : undefined,
       errorClass: typeof q.errorClass === 'string' ? q.errorClass : undefined,
       runId: typeof q.runId === 'string' ? q.runId : undefined,
@@ -4305,7 +4734,9 @@ export function createApiRouter(): Router {
   router.get('/automation/console/dlq', async (req, res) => {
     const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
     const limit = Number.isFinite(rawLimit) ? Math.min(250, Math.max(10, Math.floor(rawLimit))) : 100;
-    res.json({ jobs: await listDeadLetterJobs(getAppDb(), limit) });
+    const rawBrandId = typeof req.query.brandGroupId === 'string' && req.query.brandGroupId ? Number(req.query.brandGroupId) : undefined;
+    const brandGroupId = rawBrandId && Number.isInteger(rawBrandId) && rawBrandId > 0 ? rawBrandId : undefined;
+    res.json({ jobs: await listDeadLetterJobs(getAppDb(), limit, brandGroupId) });
   });
 
   router.post('/automation/console/dlq/:id/requeue', requireAdmin, async (req: AuthedRequest, res) => {
@@ -4486,7 +4917,7 @@ export function createApiRouter(): Router {
   });
 
   // One-click safe Practice Mode sandbox (generates real PNG slides, zero live social API calls, zero fake DB accounts)
-  router.post('/autopilot/test-run', async (req: AuthedRequest, res) => {
+  router.post('/autopilot/test-run', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       contentType: z.enum(['panchang', 'rashifal', 'numerology', 'knowledge', 'dosh_upay', 'vastu', 'palmistry']).default('panchang'),
       mediaType: z.enum(['carousel', 'image']).default('carousel'),
@@ -4808,7 +5239,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/test-posting/generate', async (req: AuthedRequest, res) => {
+  router.post('/test-posting/generate', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       brandGroupId: z.number().int().positive(),
       mediaType: z.enum(['image', 'carousel', 'video']).default('carousel'),

@@ -43,6 +43,7 @@ import {
   isExternalPostgresActive,
 } from './src/server/db/database';
 import { createApiRouter } from './src/server/api/routes';
+import { recoverQueuedRenderJobs } from './src/server/services/auto_pipeline_service';
 import { getAutopilotConfig } from './src/server/services/autopilot_service';
 import { startAutomationScheduler } from './src/server/services/factory_service';
 import { detectVoiceProviders } from './src/server/engines/voice_engine';
@@ -113,6 +114,12 @@ async function bootstrap() {
   );
   if (orphanedTestQueued.changes > 0) {
     logStructured('warn', 'orphaned_queued_renders_failed', { count: orphanedTestQueued.changes });
+  }
+  if (process.env.DISABLE_IN_PROCESS_QUEUE !== 'true') {
+    const recoveredAutoRenders = await recoverQueuedRenderJobs(db);
+    if (recoveredAutoRenders > 0) {
+      logStructured('info', 'resumed_queued_renders_on_boot', { count: recoveredAutoRenders });
+    }
   }
 
   const app = express();

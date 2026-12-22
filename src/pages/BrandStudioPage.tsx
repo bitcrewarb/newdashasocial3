@@ -126,14 +126,18 @@ const SIGN_MODE_LABEL: Record<string, string> = {
 export const BrandStudioPage: React.FC<{
   selectedDate: string;
   selectedLocationId: string;
-}> = ({ selectedDate, selectedLocationId }) => {
+  embeddedBrandId?: number;
+  initialTab?: 'overview' | 'designs' | 'hooks' | 'test-lab' | 'identity';
+}> = ({ selectedDate, selectedLocationId, embeddedBrandId, initialTab }) => {
   const { id } = useParams<{ id: string }>();
-  const brandGroupId = Number(id);
+  const brandGroupId = embeddedBrandId ?? Number(id);
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
   const queryClient = useQueryClient();
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'designs' | 'hooks' | 'test-lab' | 'identity'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'designs' | 'hooks' | 'test-lab' | 'identity'>(
+    initialTab || 'overview'
+  );
   const [notice, setNotice] = useState<{
     ok: boolean;
     text: string;

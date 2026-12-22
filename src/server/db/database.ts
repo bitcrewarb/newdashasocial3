@@ -165,6 +165,40 @@ export async function initPostgresSchema(pgDb: AppDb): Promise<void> {
   }
   const sql = fs.readFileSync(schemaPath, 'utf-8');
   await pgDb.exec(sql);
+
+  // Idempotent additive v2 backfills (never overwrite explicit values)
+  await pgDb.exec(`
+    UPDATE render_jobs rj
+    SET brand_group_id = (rj.input_manifest->>'brandGroupId')::BIGINT
+    WHERE rj.brand_group_id IS NULL
+      AND (rj.input_manifest->>'brandGroupId') ~ '^[0-9]+$'
+      AND EXISTS (SELECT 1 FROM brand_groups bg WHERE bg.id = (rj.input_manifest->>'brandGroupId')::BIGINT);
+
+    UPDATE automation_logs al
+    SET brand_group_id = sap.brand_group_id
+    FROM social_account_profiles sap
+    WHERE al.brand_group_id IS NULL
+      AND al.account_id = sap.id
+      AND sap.brand_group_id IS NOT NULL;
+
+    UPDATE publish_attempts pa
+    SET brand_group_id = sap.brand_group_id
+    FROM social_account_profiles sap
+    WHERE pa.brand_group_id IS NULL
+      AND pa.account_id = sap.id
+      AND sap.brand_group_id IS NOT NULL;
+
+    UPDATE social_account_profiles sap
+    SET last_published_at = sub.max_pub
+    FROM (
+      SELECT account_id, MAX(published_at) AS max_pub
+      FROM social_publish_queue
+      WHERE status = 'PUBLISHED' AND published_at IS NOT NULL AND account_id IS NOT NULL
+      GROUP BY account_id
+    ) sub
+    WHERE sap.id = sub.account_id
+      AND sap.last_published_at IS NULL;
+  `);
 }
 
 export async function createInMemoryPostgresDb(options?: {

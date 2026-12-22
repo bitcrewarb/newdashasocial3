@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
@@ -92,6 +93,9 @@ export const CarouselStudioPage: React.FC<CarouselStudioPageProps> = ({ selected
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
   const queryClient = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const rawBrandGroupId = searchParams.get('brandGroupId');
+  const activeBrandGroupId = rawBrandGroupId && Number(rawBrandGroupId) > 0 ? Number(rawBrandGroupId) : null;
 
   const [tab, setTab] = useState<'create' | 'topics'>('create');
   const [mediaType, setMediaType] = useState<'carousel' | 'image'>('carousel');
@@ -115,8 +119,11 @@ export const CarouselStudioPage: React.FC<CarouselStudioPageProps> = ({ selected
   const [tBody, setTBody] = useState('');
 
   const { data: decksData, isLoading } = useQuery({
-    queryKey: ['carousels'],
-    queryFn: () => apiFetch<{ items: CarouselDeck[] }>('/carousels?limit=36'),
+    queryKey: ['carousels', activeBrandGroupId],
+    queryFn: () =>
+      apiFetch<{ items: CarouselDeck[] }>(
+        activeBrandGroupId ? `/carousels?limit=36&brandGroupId=${activeBrandGroupId}` : '/carousels?limit=36'
+      ),
   });
 
   const { data: knowledgeData } = useQuery({
@@ -149,6 +156,7 @@ export const CarouselStudioPage: React.FC<CarouselStudioPageProps> = ({ selected
           format,
           themeId,
           knowledgeEntryKey: contentType === 'knowledge' ? knowledgeKey || undefined : undefined,
+          brandGroupId: activeBrandGroupId,
         }),
       });
       setSelectedDeckId(res.deck.id);
@@ -211,9 +219,13 @@ export const CarouselStudioPage: React.FC<CarouselStudioPageProps> = ({ selected
         text:
           res.scheduledCount > 0
             ? `Added to schedule for ${res.scheduledCount} matching account(s).`
-            : 'No matching account connected yet. Go to Daily Auto-Post to test first or add accounts.',
+            : res.skippedReasons && res.skippedReasons.length > 0
+              ? `No account queued: ${res.skippedReasons.join(' | ')}`
+              : 'No matching account connected yet. Add accounts inside your brand workspace first.',
       });
       queryClient.invalidateQueries({ queryKey: ['autopilot-calendar'] });
+      queryClient.invalidateQueries({ queryKey: ['brand-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['brands-summary'] });
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : 'Could not schedule this post.' });
     } finally {

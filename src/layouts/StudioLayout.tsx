@@ -2,18 +2,17 @@ import React, { useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   Activity,
-  Calendar,
-  LayoutDashboard,
+  CalendarDays,
+  Layers,
   LogOut,
   Menu,
   Send,
   Settings,
-  Share2,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { GeoLocation } from '../types/studio';
+import emblemImg from '../assets/images/dashamarg_emblem_1797568319198.jpg';
 
 interface StudioLayoutProps {
   children: React.ReactNode;
@@ -27,45 +26,38 @@ interface StudioLayoutProps {
 const NAV_ITEMS = [
   {
     path: '/',
-    label: 'Home',
-    icon: LayoutDashboard,
-    matches: ['/'],
+    label: 'Brands',
+    icon: Layers,
+    matches: ['/', '/social'],
+    prefixes: ['/brands/', '/social/'],
   },
   {
-    path: '/today',
-    label: "Today's Content",
-    icon: Sparkles,
-    matches: ['/today', '/panchang', '/rashifal', '/numerology', '/scripts', '/videos', '/carousel-studio', '/creatives'],
-  },
-  {
-    path: '/social',
-    label: 'Social Accounts',
-    icon: Share2,
-    matches: ['/social'],
+    path: '/posts',
+    label: 'All Posts',
+    icon: CalendarDays,
+    matches: ['/posts', '/schedule', '/calendar', '/today', '/panchang', '/rashifal', '/numerology', '/scripts', '/videos', '/carousel-studio', '/creatives'],
+    prefixes: [] as string[],
   },
   {
     path: '/test-posting',
     label: 'Test Posting',
     icon: Send,
     matches: ['/test-posting'],
-  },
-  {
-    path: '/schedule',
-    label: 'Post Schedule',
-    icon: Calendar,
-    matches: ['/schedule', '/calendar'],
+    prefixes: [] as string[],
   },
   {
     path: '/activity',
-    label: 'Activity & Safety',
+    label: 'Activity & Errors',
     icon: Activity,
     matches: ['/activity', '/automation-console', '/automation-preview'],
+    prefixes: [] as string[],
   },
   {
     path: '/settings',
     label: 'Settings',
     icon: Settings,
     matches: ['/settings', '/voice', '/phrases', '/data-bank', '/test-lab'],
+    prefixes: [] as string[],
   },
 ];
 
@@ -81,19 +73,19 @@ export const StudioLayout: React.FC<StudioLayoutProps> = ({
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const isPathMatch = (matches: string[]) =>
+  const isPathMatch = (matches: string[], prefixes: string[] = []) =>
     matches.includes(location.pathname) ||
-    (matches.includes('/social') && location.pathname.startsWith('/social/'));
+    prefixes.some((p) => location.pathname.startsWith(p));
 
   const currentNav =
-    NAV_ITEMS.find((n) => isPathMatch(n.matches)) || NAV_ITEMS[0];
+    NAV_ITEMS.find((n) => isPathMatch(n.matches, n.prefixes)) || NAV_ITEMS[0];
 
   const SidebarContent = () => (
     <div className="flex h-full flex-col justify-between bg-[#F4EFE4] border-r border-[#C6A45B]/35">
       <div className="overflow-y-auto flex-1">
         <div className="flex items-center gap-3 px-5 py-5 border-b border-[#C6A45B]/35">
           <img
-            src="/src/assets/images/dashamarg_emblem_1797568319198.jpg"
+            src={emblemImg}
             alt="Dashamarg"
             className="h-9 w-9 rounded-lg object-cover border border-[#C6A45B]/40 shrink-0"
             referrerPolicy="no-referrer"
@@ -109,7 +101,7 @@ export const StudioLayout: React.FC<StudioLayoutProps> = ({
         <nav className="p-3 space-y-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active = isPathMatch(item.matches);
+            const active = isPathMatch(item.matches, item.prefixes);
             return (
               <Link
                 key={item.path}

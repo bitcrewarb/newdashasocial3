@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Eye, Film, Palette, Play, RefreshCw, Share2, Sparkles, XCircle } from 'lucide-react';
 import { AuthenticatedVideoPlayer } from '../components/AuthenticatedVideoPlayer';
@@ -67,6 +68,9 @@ const THREE_RASHI_PRESETS: Array<{ label: string; signs: string[] }> = [
 
 export const VideoStudioPage: React.FC<VideoStudioPageProps> = ({ selectedDate, selectedLocationId }) => {
   const queryClient = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const rawBrandGroupId = searchParams.get('brandGroupId');
+  const activeBrandGroupId = rawBrandGroupId && Number(rawBrandGroupId) > 0 ? Number(rawBrandGroupId) : null;
   const [contentType, setContentType] = useState<'rashifal' | 'panchang' | 'numerology'>('rashifal');
   const [rashiMode, setRashiMode] = useState<'single' | 'triple'>('single');
   const [tripleSigns, setTripleSigns] = useState<string[]>(['mesh', 'vrishabh', 'mithun']);
@@ -295,6 +299,7 @@ export const VideoStudioPage: React.FC<VideoStudioPageProps> = ({ selectedDate, 
           enableDynamicFrame: false,
           burnSubtitles: false,
           watermarkEnabled: false,
+          brandGroupId: activeBrandGroupId,
         }),
       });
       setPreviewJobId(res.jobId);
@@ -316,16 +321,24 @@ export const VideoStudioPage: React.FC<VideoStudioPageProps> = ({ selectedDate, 
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const res = await apiFetch<{ scheduledCount: number; skippedReasons: string[] }>('/social/queue', {
+      const res = await apiFetch<{ scheduledCount: number; skippedReasons?: string[] }>('/social/queue/video', {
         method: 'POST',
-        body: JSON.stringify({ jobId }),
+        body: JSON.stringify({
+          jobId,
+          brandGroupId: activeBrandGroupId,
+          dateIst: selectedDate,
+        }),
       });
       setStatusMsg(
         res.scheduledCount > 0
-          ? `Scheduled ${res.scheduledCount} staggered social upload(s) for ${jobId}.`
-          : `No channels queued: ${res.skippedReasons.join(' | ')}`
+          ? `Scheduled ${res.scheduledCount} brand-isolated social upload(s) for ${jobId}.`
+          : `No channels queued: ${(res.skippedReasons || []).join(' | ') || 'No matching account found'}`
       );
       queryClient.invalidateQueries({ queryKey: ['social-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['all-posts-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['brand-queue'] });
+      queryClient.invalidateQueries({ queryKey: ['brand-dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['brands-summary'] });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to schedule upload');
     }
