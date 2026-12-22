@@ -1,0 +1,160 @@
+# Production Compose for Dashamarg Studio (PostgreSQL-Only).
+# - Default (PostgreSQL 16 + Web App):
+#     docker compose -f docker-compose.production.yml up -d --build
+# - With dedicated standalone publish worker (sharing /app/storage):
+#     Set DISABLE_IN_PROCESS_QUEUE=true in .env, then run:
+#     docker compose -f docker-compose.production.yml --profile worker up -d --build
+# - With optional self-hosted Mithi v2 Flash TTS:
+#     docker compose -f docker-compose.production.yml --profile mithi up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dashamarg}
+      POSTGRES_USER: ${POSTGRES_USER:-dashamarg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - dashamarg_pgdata:/var/lib/postgresql/data
+      - ./deployment/postgres/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dashamarg} -d ${POSTGRES_DB:-dashamarg}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  web:
+    build:
+      context: .
+      dockerfile: deployment/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_BACKEND: postgres
+      DATABASE_URL: ${DATABASE_URL:-}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-dashamarg}
+      POSTGRES_USER: ${POSTGRES_USER:-dashamarg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PG_SSL: ${PG_SSL:-false}
+      PG_SSL_REJECT_UNAUTHORIZED: ${PG_SSL_REJECT_UNAUTHORIZED:-true}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      DISABLE_IN_PROCESS_QUEUE: ${DISABLE_IN_PROCESS_QUEUE:-false}
+      STORAGE_DIR: /app/storage
+      SWISS_EPH_PATH: /app/storage/ephemeris
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=16 chars) in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET (>=16 chars) in .env}
+      SOCIAL_CREDENTIALS_ENCRYPTION_KEY: ${SOCIAL_CREDENTIALS_ENCRYPTION_KEY:?Set SOCIAL_CREDENTIALS_ENCRYPTION_KEY (>=16 chars) in .env}
+      APP_URL: ${APP_URL:?Set APP_URL (public HTTPS URL) in .env}
+      DEFAULT_TIMEZONE: ${DEFAULT_TIMEZONE:-Asia/Kolkata}
+      DEFAULT_LOCATION_ID: ${DEFAULT_LOCATION_ID:-ludhiana-in}
+      TTS_MODE: ${TTS_MODE:-hybrid}
+      MITHI_TTS_URL: ${MITHI_TTS_URL:-}
+      MITHI_TTS_API_KEY: ${MITHI_TTS_API_KEY:-}
+      MITHI_TTS_TIMEOUT_MS: ${MITHI_TTS_TIMEOUT_MS:-25000}
+      MITHI_DEFAULT_VOICE_HI: ${MITHI_DEFAULT_VOICE_HI:-vaidehi}
+      MITHI_DEFAULT_VOICE_EN: ${MITHI_DEFAULT_VOICE_EN:-vaidehi}
+    volumes:
+      - dashamarg_storage:/app/storage
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"
+
+  # Optional standalone PostgreSQL SKIP LOCKED publish worker (shares /app/storage with `web`).
+  # Set DISABLE_IN_PROCESS_QUEUE=true in .env and start with:
+  #   docker compose -f docker-compose.production.yml --profile worker up -d --build
+  publish-worker:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: deployment/Dockerfile
+    command: ["npx", "tsx", "src/server/workers/entrypoint.ts"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      WORKER_ROLE: publish
+      WORKER_POLL_MS: ${WORKER_POLL_MS:-20000}
+      PUBLISH_BATCH_LIMIT: ${PUBLISH_BATCH_LIMIT:-20}
+      DATABASE_BACKEND: postgres
+      DATABASE_URL: ${DATABASE_URL:-}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-dashamarg}
+      POSTGRES_USER: ${POSTGRES_USER:-dashamarg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PG_SSL: ${PG_SSL:-false}
+      PG_SSL_REJECT_UNAUTHORIZED: ${PG_SSL_REJECT_UNAUTHORIZED:-true}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      STORAGE_DIR: /app/storage
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=16 chars) in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET (>=16 chars) in .env}
+      SOCIAL_CREDENTIALS_ENCRYPTION_KEY: ${SOCIAL_CREDENTIALS_ENCRYPTION_KEY:?Set SOCIAL_CREDENTIALS_ENCRYPTION_KEY (>=16 chars) in .env}
+      APP_URL: ${APP_URL:?Set APP_URL (public HTTPS URL) in .env}
+    volumes:
+      - dashamarg_storage:/app/storage
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # Optional dedicated Oomni/mithi-v2-flash TTS microservice.
+  # Start with: docker compose -f docker-compose.production.yml --profile mithi up -d --build
+  # Then set MITHI_TTS_URL=http://mithi-tts:8001 in .env
+  mithi-tts:
+    profiles: ["mithi"]
+    build:
+      context: ./services/mithi-tts
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MITHI_TTS_API_KEY: ${MITHI_TTS_API_KEY:-}
+      MITHI_DEFAULT_VOICE_HI: ${MITHI_DEFAULT_VOICE_HI:-vaidehi}
+      MITHI_DEFAULT_VOICE_EN: ${MITHI_DEFAULT_VOICE_EN:-vaidehi}
+      MITHI_DEVICE: ${MITHI_DEVICE:-auto}
+      MITHI_CPU_THREADS: ${MITHI_CPU_THREADS:-0}
+      MITHI_PRELOAD: "true"
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  dashamarg_storage:
+  dashamarg_pgdata:

@@ -1,0 +1,78 @@
+# Production Compose with PostgreSQL 16 and Nginx TLS reverse proxy.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-dashamarg}
+      - POSTGRES_USER=${POSTGRES_USER:-dashamarg}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - dashamarg_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dashamarg} -d ${POSTGRES_DB:-dashamarg}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  dashamarg-app:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
+      - SOCIAL_CREDENTIALS_ENCRYPTION_KEY=${SOCIAL_CREDENTIALS_ENCRYPTION_KEY:?SOCIAL_CREDENTIALS_ENCRYPTION_KEY is required}
+      - APP_URL=${APP_URL:?APP_URL (public HTTPS) is required for Meta Instagram publishing}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://studio.dashamarg.com}
+      - DATABASE_BACKEND=postgres
+      - DATABASE_URL=${DATABASE_URL:-postgres://${POSTGRES_USER:-dashamarg}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-dashamarg}}
+      - STORAGE_DIR=/app/storage
+      - EPHEMERIS_BACKEND=${EPHEMERIS_BACKEND:-auto}
+      - SWISS_EPH_PATH=/app/storage/ephemeris
+      - TTS_MODE=${TTS_MODE:-hybrid}
+      - AUTOPILOT_WINDOW_START_IST=${AUTOPILOT_WINDOW_START_IST:-06:00}
+      - AUTOPILOT_WINDOW_END_IST=${AUTOPILOT_WINDOW_END_IST:-20:00}
+      - DEFAULT_TIMEZONE=Asia/Kolkata
+      - DEFAULT_LOCATION_ID=ludhiana-in
+      - VITE_API_BASE_URL=${VITE_API_BASE_URL:-/api/v1}
+    volumes:
+      - dashamarg_storage:/app/storage
+      - dashamarg_backups:/backups
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  dashamarg-nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/dashamarg.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_DIR:-./nginx/certs}:/etc/nginx/certs:ro
+    depends_on:
+      dashamarg-app:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  dashamarg_pgdata:
+  dashamarg_storage:
+  dashamarg_backups:

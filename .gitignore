@@ -1,0 +1,30 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
+.env*
+!.env.example
+
+# All runtime & generated data (auto-recreated empty on server startup)
+storage/
+
+# Optional backup dumps / local TLS certs (keeps deployment/postgres/schema.sql tracked)
+*.dump
+*.sql.gz
+*.pem
+*.key
+*.crt
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# AI Studio unused chat attachment leftovers
+public/assets/aistudio/
+
